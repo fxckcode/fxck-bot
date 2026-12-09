@@ -1,0 +1,219 @@
+//! Public webhook receiver: verify, deduplicate, enqueue, answer fast.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+
+use crate::{
+    ports::{DeliveryStore, Job, JobQueue},
+    signature,
+};
+
+/// GitHub delivers payloads up to 25 MB; axum's default limit is 2 MB.
+const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub secret: Arc<[u8]>,
+    pub store: Arc<dyn DeliveryStore>,
+    pub queue: Arc<dyn JobQueue>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/webhook", post(handle))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+/// Events the worker understands. Everything else is acknowledged and dropped.
+const HANDLED_EVENTS: &[&str] = &["pull_request"];
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    // 1. Authenticate over the raw bytes, before looking at anything else.
+    let Some(sig) = header(&headers, "x-hub-signature-256") else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if !signature::verify(&state.secret, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    let (Some(event), Some(delivery_id)) = (
+        header(&headers, "x-github-event"),
+        header(&headers, "x-github-delivery"),
+    ) else {
+        return StatusCode::BAD_REQUEST;
+    };
+
+    // 2. Ack events we do not process (ping, push, ...) without queueing.
+    if !HANDLED_EVENTS.contains(&event) {
+        return StatusCode::ACCEPTED;
+    }
+
+    // 3. Deduplicate redeliveries.
+    match state.store.first_seen(delivery_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(delivery_id, "duplicate delivery ignored");
+            return StatusCode::ACCEPTED;
+        }
+        Err(err) => {
+            tracing::error!(%err, "delivery store failed");
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+    }
+
+    // 4. Enqueue. GitHub does not retry failed deliveries automatically, so on
+    //    failure we roll back the dedupe mark and return 503 to make a manual
+    //    redelivery possible.
+    let job = Job {
+        delivery_id: delivery_id.to_owned(),
+        event: event.to_owned(),
+        payload: body.to_vec(),
+    };
+    if let Err(err) = state.queue.enqueue(job).await {
+        tracing::error!(%err, delivery_id, "enqueue failed");
+        let _ = state.store.release(delivery_id).await;
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::ACCEPTED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        memory::{InMemoryDeliveryStore, InMemoryQueue},
+        ports::Job,
+    };
+    use axum::{body::Body, http::Request};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tower::ServiceExt;
+
+    const SECRET: &[u8] = b"test-secret";
+
+    fn app() -> (Router, UnboundedReceiver<Job>) {
+        let (queue, rx) = InMemoryQueue::new();
+        let state = AppState {
+            secret: Arc::from(SECRET),
+            store: Arc::new(InMemoryDeliveryStore::default()),
+            queue: Arc::new(queue),
+        };
+        (router(state), rx)
+    }
+
+    fn sign(body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(SECRET).unwrap();
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    fn request(event: &str, delivery: &str, body: &[u8], sig: Option<String>) -> Request<Body> {
+        let mut b = Request::post("/webhook")
+            .header("x-github-event", event)
+            .header("x-github-delivery", delivery);
+        if let Some(s) = sig {
+            b = b.header("x-hub-signature-256", s);
+        }
+        b.body(Body::from(body.to_vec())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn valid_pull_request_is_accepted_and_enqueued_with_raw_bytes() {
+        let (app, mut rx) = app();
+        let body = br#"{"action":  "opened"}"#; // odd spacing on purpose
+        let res = app
+            .oneshot(request("pull_request", "d1", body, Some(sign(body))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let job = rx.try_recv().expect("job enqueued");
+        assert_eq!(job.delivery_id, "d1");
+        assert_eq!(job.event, "pull_request");
+        assert_eq!(job.payload, body.to_vec());
+    }
+
+    #[tokio::test]
+    async fn bad_or_missing_signature_is_401_and_nothing_is_enqueued() {
+        let (app, mut rx) = app();
+        let body = b"{}";
+        let bad = app
+            .clone()
+            .oneshot(request("pull_request", "d1", body, Some("sha256=00".into())))
+            .await
+            .unwrap();
+        let missing = app
+            .oneshot(request("pull_request", "d2", body, None))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivery_is_accepted_but_enqueued_once() {
+        let (app, mut rx) = app();
+        let body = b"{}";
+        for _ in 0..2 {
+            let res = app
+                .clone()
+                .oneshot(request("pull_request", "same", body, Some(sign(body))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ping_and_unhandled_events_are_acknowledged_without_enqueueing() {
+        let (app, mut rx) = app();
+        let body = b"{}";
+        for (i, ev) in ["ping", "push"].iter().enumerate() {
+            let res = app
+                .clone()
+                .oneshot(request(ev, &format!("d{i}"), body, Some(sign(body))))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_event_or_delivery_header_is_400() {
+        let (app, _rx) = app();
+        let body = b"{}";
+        let req = Request::post("/webhook")
+            .header("x-hub-signature-256", sign(body))
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn payload_larger_than_axum_default_2mb_is_accepted() {
+        let (app, mut rx) = app();
+        let body = vec![b' '; 3 * 1024 * 1024];
+        let res = app
+            .oneshot(request("pull_request", "big", &body, Some(sign(&body))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        assert!(rx.try_recv().is_ok());
+    }
+}

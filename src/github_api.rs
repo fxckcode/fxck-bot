@@ -8,7 +8,8 @@ use serde::Deserialize;
 
 use crate::ports::{PortError, PrApi};
 
-const MAX_COMMENT_PAGES: u32 = 10;
+/// Comment pages scanned for the bot comment (100 per page). Hitting this is an error, never a guess.
+const MAX_COMMENT_PAGES: u32 = 30;
 const PER_PAGE: usize = 100;
 
 pub struct GithubRest {
@@ -101,10 +102,11 @@ impl PrApi for GithubRest {
                 return Ok(Some(c.id));
             }
             if comments.len() < PER_PAGE {
-                break;
+                return Ok(None);
             }
         }
-        Ok(None)
+        // Not finding the marker here would make the caller post a duplicate comment.
+        Err(PortError(format!("too many comments to search (more than {} on #{number})", MAX_COMMENT_PAGES as usize * PER_PAGE)))
     }
 
     async fn create_comment(&self, token: &str, repo: &str, number: u64, body: &str) -> Result<(), PortError> {
@@ -117,6 +119,16 @@ impl PrApi for GithubRest {
 
     async fn update_comment(&self, token: &str, repo: &str, comment_id: u64, body: &str) -> Result<(), PortError> {
         check_repo(repo)?;
+        // Defense in depth: never edit a comment unless this app wrote it, whatever id we were given.
+        let path = format!("/repos/{repo}/issues/comments/{comment_id}");
+        let existing: Comment = Self::send(self.request(Method::GET, &path, token, JSON))
+            .await?
+            .json()
+            .await
+            .map_err(|_| PortError("github comment not understood".into()))?;
+        if existing.user.as_ref().map(|u| u.login.as_str()) != Some(self.bot_login.as_str()) {
+            return Err(PortError(format!("comment {comment_id} is not authored by this app")));
+        }
         let rb = self
             .request(Method::PATCH, &format!("/repos/{repo}/issues/comments/{comment_id}"), token, JSON)
             .json(&serde_json::json!({ "body": body }));
@@ -191,19 +203,78 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 2);
     }
 
+    /// Mock where GET of a comment returns one authored by `author`, everything else is `{}`.
+    fn comment_owner_mock(author: &'static str) -> impl Fn(&crate::testutil::Captured) -> (StatusCode, String) {
+        move |c| {
+            if c.method == "GET" {
+                (StatusCode::OK, comment(55, "body", author).to_string())
+            } else {
+                (StatusCode::OK, "{}".into())
+            }
+        }
+    }
+
     #[tokio::test]
     async fn create_update_and_label_use_the_right_verbs_paths_and_bodies() {
-        let (base, log) = mock(|_| (StatusCode::OK, "{}".into())).await;
+        let (base, log) = mock(comment_owner_mock("my-app[bot]")).await;
         let a = api(&base);
         a.create_comment("t", "o/r", 7, "hi").await.unwrap();
         a.update_comment("t", "o/r", 55, "yo").await.unwrap();
         a.add_labels("t", "o/r", 7, &["bug".into(), "tests".into()]).await.unwrap();
         let l = log.lock().unwrap().clone();
-        assert_eq!((l[0].method.as_str(), l[0].path_and_query.as_str()), ("POST", "/repos/o/r/issues/7/comments"));
+        let seen: Vec<_> = l.iter().map(|r| (r.method.as_str(), r.path_and_query.as_str())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("POST", "/repos/o/r/issues/7/comments"),
+                ("GET", "/repos/o/r/issues/comments/55"),
+                ("PATCH", "/repos/o/r/issues/comments/55"),
+                ("POST", "/repos/o/r/issues/7/labels"),
+            ]
+        );
         assert_eq!(l[0].body, r#"{"body":"hi"}"#);
-        assert_eq!((l[1].method.as_str(), l[1].path_and_query.as_str()), ("PATCH", "/repos/o/r/issues/comments/55"));
-        assert_eq!((l[2].method.as_str(), l[2].path_and_query.as_str()), ("POST", "/repos/o/r/issues/7/labels"));
-        assert_eq!(l[2].body, r#"{"labels":["bug","tests"]}"#);
+        assert_eq!(l[2].body, r#"{"body":"yo"}"#);
+        assert_eq!(l[3].body, r#"{"labels":["bug","tests"]}"#);
+    }
+
+    #[tokio::test]
+    async fn update_comment_refuses_comments_authored_by_someone_else() {
+        let (base, log) = mock(comment_owner_mock("mallory")).await;
+        let err = api(&base).update_comment("t", "o/r", 55, "x").await.unwrap_err().to_string();
+        assert!(err.contains("not authored by this app"), "{err}");
+        let methods: Vec<_> = log.lock().unwrap().iter().map(|r| r.method.clone()).collect();
+        assert_eq!(methods, ["GET"], "must not PATCH a foreign comment");
+    }
+
+    #[tokio::test]
+    async fn update_comment_fails_when_the_comment_cannot_be_read() {
+        let (base, log) = mock(|_| (StatusCode::NOT_FOUND, "{}".into())).await;
+        assert!(api(&base).update_comment("t", "o/r", 55, "x").await.is_err());
+        assert_eq!(log.lock().unwrap().len(), 1, "no PATCH after a failed read");
+    }
+
+    fn full_page_without_marker() -> String {
+        let page: Vec<_> = (0..100).map(|i| comment(i, "x", "someone")).collect();
+        serde_json::Value::Array(page).to_string()
+    }
+
+    #[tokio::test]
+    async fn find_comment_finds_the_marker_on_a_late_page() {
+        let (full, late) = (full_page_without_marker(), serde_json::json!([comment(900, MARKER, "my-app[bot]")]).to_string());
+        let (base, _) = mock(move |c| {
+            if c.path_and_query.ends_with("&page=25") { (StatusCode::OK, late.clone()) } else { (StatusCode::OK, full.clone()) }
+        })
+        .await;
+        assert_eq!(api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap(), Some(900));
+    }
+
+    #[tokio::test]
+    async fn find_comment_errors_instead_of_hiding_the_marker_behind_the_page_cap() {
+        let full = full_page_without_marker();
+        let (base, log) = mock(move |_| (StatusCode::OK, full.clone())).await;
+        let err = api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap_err().to_string();
+        assert!(err.contains("too many comments"), "{err}");
+        assert_eq!(log.lock().unwrap().len(), MAX_COMMENT_PAGES as usize);
     }
 
     #[tokio::test]

@@ -92,26 +92,22 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        memory::{InMemoryDeliveryStore, InMemoryQueue},
-        ports::Job,
-    };
+    use crate::memory::{InMemoryDeliveryStore, InMemoryQueue};
     use axum::{body::Body, http::Request};
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
-    use tokio::sync::mpsc::UnboundedReceiver;
     use tower::ServiceExt;
 
     const SECRET: &[u8] = b"test-secret";
 
-    fn app() -> (Router, UnboundedReceiver<Job>) {
-        let (queue, rx) = InMemoryQueue::new();
+    fn app() -> (Router, Arc<InMemoryQueue>) {
+        let queue = Arc::new(InMemoryQueue::new(3));
         let state = AppState {
             secret: Arc::from(SECRET),
             store: Arc::new(InMemoryDeliveryStore::default()),
-            queue: Arc::new(queue),
+            queue: queue.clone(),
         };
-        (router(state), rx)
+        (router(state), queue)
     }
 
     fn sign(body: &[u8]) -> String {
@@ -132,14 +128,14 @@ mod tests {
 
     #[tokio::test]
     async fn valid_pull_request_is_accepted_and_enqueued_with_raw_bytes() {
-        let (app, mut rx) = app();
+        let (app, rx) = app();
         let body = br#"{"action":  "opened"}"#; // odd spacing on purpose
         let res = app
             .oneshot(request("pull_request", "d1", body, Some(sign(body))))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
-        let job = rx.try_recv().expect("job enqueued");
+        let job = rx.try_reserve().expect("job enqueued").job;
         assert_eq!(job.delivery_id, "d1");
         assert_eq!(job.event, "pull_request");
         assert_eq!(job.payload, body.to_vec());
@@ -147,7 +143,7 @@ mod tests {
 
     #[tokio::test]
     async fn bad_or_missing_signature_is_401_and_nothing_is_enqueued() {
-        let (app, mut rx) = app();
+        let (app, rx) = app();
         let body = b"{}";
         let bad = app
             .clone()
@@ -160,12 +156,12 @@ mod tests {
             .unwrap();
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_reserve().is_none());
     }
 
     #[tokio::test]
     async fn duplicate_delivery_is_accepted_but_enqueued_once() {
-        let (app, mut rx) = app();
+        let (app, rx) = app();
         let body = b"{}";
         for _ in 0..2 {
             let res = app
@@ -175,13 +171,13 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::ACCEPTED);
         }
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_reserve().is_some());
+        assert!(rx.try_reserve().is_none());
     }
 
     #[tokio::test]
     async fn ping_and_unhandled_events_are_acknowledged_without_enqueueing() {
-        let (app, mut rx) = app();
+        let (app, rx) = app();
         let body = b"{}";
         for (i, ev) in ["ping", "push"].iter().enumerate() {
             let res = app
@@ -191,7 +187,7 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::ACCEPTED);
         }
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_reserve().is_none());
     }
 
     #[tokio::test]
@@ -207,13 +203,13 @@ mod tests {
 
     #[tokio::test]
     async fn payload_larger_than_axum_default_2mb_is_accepted() {
-        let (app, mut rx) = app();
+        let (app, rx) = app();
         let body = vec![b' '; 3 * 1024 * 1024];
         let res = app
             .oneshot(request("pull_request", "big", &body, Some(sign(&body))))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_reserve().is_some());
     }
 }

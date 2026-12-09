@@ -4,6 +4,7 @@ pub mod github_auth;
 pub mod memory;
 pub mod ports;
 pub mod prompt;
+pub mod runner;
 pub mod signature;
 #[cfg(test)]
 mod testutil;

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gh_bot::{
@@ -6,14 +7,17 @@ use gh_bot::{
     github_api::GithubRest,
     github_auth::{GithubAppSource, TokenCache},
     memory::{InMemoryDeliveryStore, InMemoryQueue},
+    runner::{Runner, default_backoff},
     webhook::{self, AppState},
     worker::Worker,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 /// Jobs processed at once. Keeps us far from GitHub's 100-concurrent-request secondary limit.
 const MAX_CONCURRENT_JOBS: usize = 4;
+/// Deliveries of one job before it is dead-lettered.
+const MAX_ATTEMPTS: u32 = 3;
 
 fn env(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("{name} is not set"))
@@ -47,33 +51,62 @@ async fn main() -> Result<()> {
         )?),
     });
 
-    let (queue, mut rx) = InMemoryQueue::new();
+    let queue = Arc::new(InMemoryQueue::new(MAX_ATTEMPTS));
+    let store = Arc::new(InMemoryDeliveryStore::default());
     let state = AppState {
         secret: Arc::from(webhook_secret.into_bytes()),
-        store: Arc::new(InMemoryDeliveryStore::default()),
-        queue: Arc::new(queue),
+        store: store.clone(),
+        queue: queue.clone(),
     };
 
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS));
+    // One signal fans out to the HTTP server and the job runner.
+    let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        while let Some(job) = rx.recv().await {
-            let (worker, permit) = (worker.clone(), permits.clone().acquire_owned().await);
-            tokio::spawn(async move {
-                let _permit = permit;
-                match worker.handle(&job).await {
-                    Ok(outcome) => tracing::info!(delivery_id = %job.delivery_id, ?outcome, "job done"),
-                    Err(err) => tracing::error!(delivery_id = %job.delivery_id, %err, "job failed"),
-                }
-            });
-        }
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received");
+        let _ = stop_tx.send(true);
+    });
+    let stopped = |mut rx: watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    };
+
+    let runner = Runner {
+        queue,
+        store,
+        handler: worker,
+        concurrency: MAX_CONCURRENT_JOBS,
+        backoff: default_backoff,
+        poll: Duration::from_secs(1),
+    };
+    let runner_task = tokio::spawn({
+        let shutdown = stopped(stop_rx.clone());
+        async move { runner.run(shutdown).await }
     });
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!(port, "listening");
     axum::serve(listener, webhook::router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(stopped(stop_rx))
         .await?;
+
+    // HTTP is down; let in-flight jobs finish before exiting.
+    runner_task.await?;
     Ok(())
+}
+
+/// Completes on Ctrl+C, or on SIGTERM where available (what container orchestrators send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

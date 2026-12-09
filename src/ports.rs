@@ -1,5 +1,7 @@
 //! Ports (interfaces) the application depends on. Adapters live elsewhere.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 /// A webhook delivery accepted for asynchronous processing.
@@ -24,9 +26,34 @@ pub trait DeliveryStore: Send + Sync {
     async fn release(&self, id: &str) -> Result<(), PortError>;
 }
 
+/// A job handed to a consumer. It stays "in flight" until acked, retried or dead-lettered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub job: Job,
+    /// 1 for the first delivery, then 2, 3, ...
+    pub attempt: u32,
+    /// Adapter-private handle used to find the job again (e.g. its serialized form in Redis).
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryOutcome {
+    /// Scheduled to run again after the delay.
+    Retried,
+    /// Attempts exhausted: parked in the dead-letter list for inspection.
+    DeadLettered,
+}
+
 #[async_trait]
 pub trait JobQueue: Send + Sync {
     async fn enqueue(&self, job: Job) -> Result<(), PortError>;
+    /// Waits up to `wait` for the next job. `None` means nothing arrived in time.
+    async fn reserve(&self, wait: Duration) -> Result<Option<Lease>, PortError>;
+    /// The job finished (or can never succeed): forget it.
+    async fn ack(&self, lease: &Lease) -> Result<(), PortError>;
+    /// The job failed transiently: run it again after `delay`, or dead-letter it when
+    /// the queue's maximum number of attempts has been reached.
+    async fn retry(&self, lease: &Lease, delay: Duration) -> Result<RetryOutcome, PortError>;
 }
 
 // ---- Worker ports ----------------------------------------------------------

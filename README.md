@@ -15,6 +15,7 @@ Set these environment variables, then `cargo run`:
 | `GITHUB_BOT_LOGIN` | yes | The app's bot user, e.g. `my-app[bot]`. Only its comments are ever edited |
 | `ANTHROPIC_API_KEY` | yes | |
 | `ANTHROPIC_MODEL` | no | Default `claude-haiku-5-5` |
+| `REDIS_URL` | no | e.g. `redis://127.0.0.1:6379`. Enables the persistent queue and dedupe (see below) |
 | `PORT` | no | Default `3000`; webhook endpoint is `POST /webhook` |
 | `GITHUB_API_URL` / `ANTHROPIC_API_URL` | no | Override base URLs (tests, GHES) |
 
@@ -32,5 +33,19 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Queue and delivery store are in-memory for now: a restart loses queued jobs and forgets seen deliveries
-(Redis adapters are the next task).
+## Queue and dedupe storage
+
+- **Without `REDIS_URL`** the queue and the delivery-id store are in memory: a restart loses queued jobs,
+  pending retries and the memory of seen deliveries. Fine for development only.
+- **With `REDIS_URL`** both live in Redis (requires Redis >= 6.2 for `LMOVE`). Failed jobs are retried
+  (3 attempts, backoff 5 s / 30 s), retries survive restarts, and jobs that exhaust their attempts are
+  parked in `ghbot:dead` and their delivery id is released so GitHub's "Redeliver" works again.
+- Run **one** bot process per Redis prefix: on startup it re-queues every job still marked in flight,
+  which is only safe when no other consumer is alive.
+
+Local Redis for development and for the integration tests:
+
+```
+docker compose up -d redis
+REDIS_URL=redis://127.0.0.1:6390 cargo test redis_adapters -- --ignored
+```

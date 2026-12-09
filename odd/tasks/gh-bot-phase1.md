@@ -17,8 +17,9 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 - [x] T2 (S3,S8) DeliveryStore/JobQueue traits + in-memory impl | inline | commit: 44613da (in-memory only; Redis is T5)
 - [x] T3 (S4) installation token cache | inline | commit: a995de2 (RED 3/6 observed; 6 tests; JWT signing + real HTTP source not exercised yet)
 - [x] T4a (S5,S7) worker core behind ports (fakes) | inline | commit: 3932ab4 (RED 9/11 observed; 28 tests total)
-- [x] T4b (S5,S6,S7) adapters: GitHub REST PrApi, Anthropic Summarizer, prompt builder, wiring in main | inline | commit: PENDING_HASH (prompt RED 9/9 observed; adapters tested vs local mock; e2e smoke OK; 47 tests)
+- [x] T4b (S5,S6,S7) adapters: GitHub REST PrApi, Anthropic Summarizer, prompt builder, wiring in main | inline | commit: de96fd9 (prompt RED 9/9 observed; adapters tested vs local mock; e2e smoke OK; 47 tests)
 - [ ] T5 (S3,S8) Redis impl of both ports | inline | commit: -
+- [ ] T6 (S3,S5) hardening from review advisories (see L10) | inline | commit: -
 
 ## Log
 - L1 (2026-12-08): "Sí, Rust y Fase 1" (Fase 1: servidor con firma verificada, cola e idempotencia; worker que resume el PR y lo etiqueta; basado en el estudio de viabilidad del usuario).
@@ -30,3 +31,5 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 - L7: E2E smoke (scratch, not committed): real binary + python mock of GitHub/Anthropic + throwaway RSA key. Verified: RS256 JWT (iss=app id, ttl 600s), 202, one comment, label "admin" dropped, duplicate ignored, bad signature 401. Handler latency 2-18 ms (debug); the ~200 ms seen with curl to `localhost` is client-side IPv6 fallback (connect=0.21s), not the server.
 - L8: `.env.example` write was blocked by a deny rule; config documented in README.md instead (not circumvented).
 - L9: Risk: item 2 (credentials: App private key JWT, installation tokens, API key, only-bot-comment edit guard). Review assess requested after commit.
+- L10: Native review of de96fd9 (lenses risk+resilience, high via item 2) APPROVED and acknowledged (authority burned). Non-blocking advisories, to do in T5/T6: (a) a job that fails on a transient upstream error (429/5xx/timeout) is dropped while its delivery id stays recorded, so a GitHub redelivery is ignored as duplicate: T5 should ack/retry and release the dedupe mark on failure; (b) shutdown only stops HTTP on ctrl_c, drops in-flight jobs and ignores SIGTERM: drain workers and handle SIGTERM; (c) update_comment does not itself verify authorship (guard lives in find_comment): defense in depth; (d) prompt tag neutralization is case-sensitive; (e) find_comment caps at 10 pages (1000 comments) and would duplicate the comment beyond that.
+- L11: Two reviewer capture attempts failed earlier because the claude subprocess session had expired (client auth issue, not the code); succeeded after the user re-authenticated.

@@ -49,3 +49,7 @@ Local Redis for development and for the integration tests:
 docker compose up -d redis
 REDIS_URL=redis://127.0.0.1:6390 cargo test redis_adapters -- --ignored
 ```
+
+## License
+
+[MIT](LICENSE)

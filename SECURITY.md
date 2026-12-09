@@ -7,7 +7,7 @@ Please do not report security vulnerabilities in public issues. Contact the repo
 ## Deployment notes
 
 - Keep `.env` and the GitHub App private key outside source control.
-- Restrict the private key file to its owner (`chmod 600`) and mount it read-only.
+- The container runs as UID/GID `10001:10001`. Make the host private key owned by that identity and readable only by its owner (`sudo chown 10001:10001 /path/to/github-app.pem && sudo chmod 600 /path/to/github-app.pem`); mount it read-only. Never run the bot container as `0:0`.
 - Grant the GitHub App only the repository permissions listed in the README.
 - Keep the bot and Redis ports bound to loopback behind an HTTPS reverse proxy.
 - Rotate exposed credentials promptly and review webhook delivery logs after a suspected compromise.

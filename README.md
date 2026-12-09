@@ -40,7 +40,7 @@ Subscribe to the **Pull request** event. Set the webhook URL to `https://bot.exa
 ## Run on a server
 
 1. Copy `.env.example` to `.env` and fill in the values.
-2. Put the App private key at the path in `GITHUB_PRIVATE_KEY_HOST_PATH`; restrict it with `chmod 600 github-app.pem` and set the path in `.env` if different.
+2. Put the App private key at the path in `GITHUB_PRIVATE_KEY_HOST_PATH`. The container reads it as UID/GID `10001:10001`, so make the host file readable by that identity and by no other users: `sudo chown 10001:10001 /path/to/github-app.pem && sudo chmod 600 /path/to/github-app.pem`. Set the path in `.env` if different. The container must remain non-root.
 3. Start the services with `docker compose up -d --build`.
 4. Point an HTTPS reverse proxy at `127.0.0.1:3000`. For example, Caddy can use:
 

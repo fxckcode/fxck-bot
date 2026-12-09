@@ -1,6 +1,11 @@
+pub mod anthropic;
+pub mod github_api;
 pub mod github_auth;
 pub mod memory;
 pub mod ports;
+pub mod prompt;
 pub mod signature;
+#[cfg(test)]
+mod testutil;
 pub mod webhook;
 pub mod worker;

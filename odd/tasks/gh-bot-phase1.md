@@ -15,8 +15,9 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 ## Tasks
 - [x] T1 (S1,S2) webhook endpoint + HMAC on raw bytes | inline | commit: 44613da (11 tests green; handler RED observed 6/6 first)
 - [x] T2 (S3,S8) DeliveryStore/JobQueue traits + in-memory impl | inline | commit: 44613da (in-memory only; Redis is T5)
-- [x] T3 (S4) installation token cache | inline | commit: ce0668e (RED 3/6 observed; 6 tests; JWT signing + real HTTP source not exercised yet)
-- [ ] T4 (S5,S6,S7) worker: summary + labels via GitHub REST + Anthropic | inline | commit: -
+- [x] T3 (S4) installation token cache | inline | commit: a995de2 (RED 3/6 observed; 6 tests; JWT signing + real HTTP source not exercised yet)
+- [x] T4a (S5,S7) worker core behind ports (fakes) | inline | commit: 3932ab4 (RED 9/11 observed; 28 tests total)
+- [x] T4b (S5,S6,S7) adapters: GitHub REST PrApi, Anthropic Summarizer, prompt builder, wiring in main | inline | commit: PENDING_HASH (prompt RED 9/9 observed; adapters tested vs local mock; e2e smoke OK; 47 tests)
 - [ ] T5 (S3,S8) Redis impl of both ports | inline | commit: -
 
 ## Log
@@ -24,3 +25,8 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 - L2: Route: all inline (no Writer trigger: units are sequential and dependent). Stack: axum 0.8, tokio, hmac 0.13, sha2 0.11, reqwest 0.13, jsonwebtoken 12; GitHub/Anthropic via reqwest (few endpoints), no octocrab.
 - L3: T1 signature module was written with its tests together (no RED observed); handler RED/GREEN observed. Signature checked against the GitHub docs reference vector.
 - L4: jsonwebtoken 12 needs features rust_crypto + use_pem (no-default-features drops PEM parsing). GithubAppSource (RSA signing, HTTP) has no automated test yet; needs a real App key or a mock server (follow-up in T4 wiring).
+- L5: T4 split into T4a (logic, done) and T4b (real adapters + wiring) to keep each unit reviewable. PrApi::find_comment must only match comments authored by the app (adapter duty, T4b). Labels use an exact allow-list; model output never decides labels outside it.
+- L6: T4b adapter tests (anthropic, github_api) were written together with the code, no RED observed; they run real HTTP against a local axum mock (src/testutil.rs). One test bug found and fixed (mock matched "page=1" inside "per_page=100").
+- L7: E2E smoke (scratch, not committed): real binary + python mock of GitHub/Anthropic + throwaway RSA key. Verified: RS256 JWT (iss=app id, ttl 600s), 202, one comment, label "admin" dropped, duplicate ignored, bad signature 401. Handler latency 2-18 ms (debug); the ~200 ms seen with curl to `localhost` is client-side IPv6 fallback (connect=0.21s), not the server.
+- L8: `.env.example` write was blocked by a deny rule; config documented in README.md instead (not circumvented).
+- L9: Risk: item 2 (credentials: App private key JWT, installation tokens, API key, only-bot-comment edit guard). Review assess requested after commit.

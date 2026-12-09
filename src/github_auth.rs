@@ -148,6 +148,13 @@ impl TokenSource for GithubAppSource {
     }
 }
 
+#[async_trait]
+impl<S: TokenSource> crate::ports::InstallationTokens for TokenCache<S> {
+    async fn token(&self, installation_id: i64) -> Result<String, crate::ports::PortError> {
+        self.get(installation_id).await.map_err(|e| crate::ports::PortError(e.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,7 +15,7 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 ## Tasks
 - [x] T1 (S1,S2) webhook endpoint + HMAC on raw bytes | inline | commit: 44613da (11 tests green; handler RED observed 6/6 first)
 - [x] T2 (S3,S8) DeliveryStore/JobQueue traits + in-memory impl | inline | commit: 44613da (in-memory only; Redis is T5)
-- [ ] T3 (S4) installation token cache | inline | commit: -
+- [x] T3 (S4) installation token cache | inline | commit: ce0668e (RED 3/6 observed; 6 tests; JWT signing + real HTTP source not exercised yet)
 - [ ] T4 (S5,S6,S7) worker: summary + labels via GitHub REST + Anthropic | inline | commit: -
 - [ ] T5 (S3,S8) Redis impl of both ports | inline | commit: -
 
@@ -23,3 +23,4 @@ Branch: feat/phase1-foundation | Delivery: ask-on-risk | Runner: `cargo test`
 - L1 (2026-12-08): "Sí, Rust y Fase 1" (Fase 1: servidor con firma verificada, cola e idempotencia; worker que resume el PR y lo etiqueta; basado en el estudio de viabilidad del usuario).
 - L2: Route: all inline (no Writer trigger: units are sequential and dependent). Stack: axum 0.8, tokio, hmac 0.13, sha2 0.11, reqwest 0.13, jsonwebtoken 12; GitHub/Anthropic via reqwest (few endpoints), no octocrab.
 - L3: T1 signature module was written with its tests together (no RED observed); handler RED/GREEN observed. Signature checked against the GitHub docs reference vector.
+- L4: jsonwebtoken 12 needs features rust_crypto + use_pem (no-default-features drops PEM parsing). GithubAppSource (RSA signing, HTTP) has no automated test yet; needs a real App key or a mock server (follow-up in T4 wiring).

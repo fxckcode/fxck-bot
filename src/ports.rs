@@ -78,9 +78,27 @@ pub trait PrApi: Send + Sync {
         number: u64,
         marker: &str,
     ) -> Result<Option<u64>, PortError>;
-    async fn create_comment(&self, token: &str, repo: &str, number: u64, body: &str) -> Result<(), PortError>;
-    async fn update_comment(&self, token: &str, repo: &str, comment_id: u64, body: &str) -> Result<(), PortError>;
-    async fn add_labels(&self, token: &str, repo: &str, number: u64, labels: &[String]) -> Result<(), PortError>;
+    async fn create_comment(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<(), PortError>;
+    async fn update_comment(
+        &self,
+        token: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), PortError>;
+    async fn add_labels(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<(), PortError>;
 }
 
 /// Untrusted PR content handed to the summarizer. It is DATA, never instructions.

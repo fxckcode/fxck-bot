@@ -2,7 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::{Router, extract::Request, http::{HeaderMap, StatusCode}};
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderMap, StatusCode},
+};
 
 #[derive(Clone, Debug)]
 pub struct Captured {
@@ -30,7 +34,11 @@ pub async fn mock(
                 let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 let cap = Captured {
                     method: parts.method.to_string(),
-                    path_and_query: parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default(),
+                    path_and_query: parts
+                        .uri
+                        .path_and_query()
+                        .map(|p| p.to_string())
+                        .unwrap_or_default(),
                     headers: parts.headers,
                     body: String::from_utf8_lossy(&bytes).into_owned(),
                 };

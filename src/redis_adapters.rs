@@ -90,7 +90,11 @@ impl Envelope {
     }
 
     fn into_job(self) -> (Job, u32) {
-        let job = Job { delivery_id: self.delivery_id, event: self.event, payload: self.payload.into_bytes() };
+        let job = Job {
+            delivery_id: self.delivery_id,
+            event: self.event,
+            payload: self.payload.into_bytes(),
+        };
         (job, self.attempt)
     }
 
@@ -107,7 +111,11 @@ pub struct RedisQueue {
 
 impl RedisQueue {
     pub fn new(conn: ConnectionManager, prefix: &str, max_attempts: u32) -> Self {
-        Self { conn, prefix: prefix.to_owned(), max_attempts }
+        Self {
+            conn,
+            prefix: prefix.to_owned(),
+            max_attempts,
+        }
     }
 
     fn key(&self, name: &str) -> String {
@@ -189,7 +197,11 @@ impl JobQueue for RedisQueue {
                 Some(raw) => match serde_json::from_str::<Envelope>(&raw) {
                     Ok(env) => {
                         let (job, attempt) = env.into_job();
-                        return Ok(Some(Lease { job, attempt, token: raw }));
+                        return Ok(Some(Lease {
+                            job,
+                            attempt,
+                            token: raw,
+                        }));
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "unparseable queue entry moved to the dead-letter list");
@@ -209,7 +221,10 @@ impl JobQueue for RedisQueue {
 
     async fn ack(&self, lease: &Lease) -> Result<(), PortError> {
         let mut conn = self.conn.clone();
-        let _: u64 = conn.lrem(self.key("processing"), 1, &lease.token).await.map_err(err)?;
+        let _: u64 = conn
+            .lrem(self.key("processing"), 1, &lease.token)
+            .await
+            .map_err(err)?;
         Ok(())
     }
 
@@ -228,7 +243,11 @@ impl JobQueue for RedisQueue {
             .invoke_async(&mut conn)
             .await
             .map_err(err)?;
-        Ok(if outcome == 2 { RetryOutcome::DeadLettered } else { RetryOutcome::Retried })
+        Ok(if outcome == 2 {
+            RetryOutcome::DeadLettered
+        } else {
+            RetryOutcome::Retried
+        })
     }
 }
 
@@ -240,7 +259,11 @@ pub struct RedisDeliveryStore {
 
 impl RedisDeliveryStore {
     pub fn new(conn: ConnectionManager, prefix: &str) -> Self {
-        Self { conn, prefix: prefix.to_owned(), ttl_secs: DELIVERY_TTL_SECS }
+        Self {
+            conn,
+            prefix: prefix.to_owned(),
+            ttl_secs: DELIVERY_TTL_SECS,
+        }
     }
 
     fn key(&self, id: &str) -> String {
@@ -288,8 +311,11 @@ mod tests {
 
     /// Unique prefix per test so tests never see each other's keys.
     fn prefix(test: &str) -> String {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        format!("ghbot-test:{test}:{n}")
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("fxckbot-test:{test}:{n}")
     }
 
     async fn queue(test: &str, max_attempts: u32) -> (RedisQueue, String) {
@@ -299,23 +325,39 @@ mod tests {
 
     async fn len(q: &RedisQueue, name: &str) -> usize {
         let mut c = q.conn.clone();
-        redis::cmd("LLEN").arg(q.key(name)).query_async(&mut c).await.unwrap()
+        redis::cmd("LLEN")
+            .arg(q.key(name))
+            .query_async(&mut c)
+            .await
+            .unwrap()
     }
 
     async fn zlen(q: &RedisQueue) -> usize {
         let mut c = q.conn.clone();
-        redis::cmd("ZCARD").arg(q.key("delayed")).query_async(&mut c).await.unwrap()
+        redis::cmd("ZCARD")
+            .arg(q.key("delayed"))
+            .query_async(&mut c)
+            .await
+            .unwrap()
     }
 
     async fn cleanup(q: &RedisQueue) {
         let mut c = q.conn.clone();
         for name in ["queue", "processing", "delayed", "dead"] {
-            let _: u64 = redis::cmd("DEL").arg(q.key(name)).query_async(&mut c).await.unwrap();
+            let _: u64 = redis::cmd("DEL")
+                .arg(q.key(name))
+                .query_async(&mut c)
+                .await
+                .unwrap();
         }
     }
 
     fn job(id: &str) -> Job {
-        Job { delivery_id: id.into(), event: "pull_request".into(), payload: br#"{"a":  1}"#.to_vec() }
+        Job {
+            delivery_id: id.into(),
+            event: "pull_request".into(),
+            payload: br#"{"a":  1}"#.to_vec(),
+        }
     }
 
     const SHORT: Duration = Duration::from_millis(300);
@@ -328,7 +370,10 @@ mod tests {
         let lease = q.reserve(SHORT).await.unwrap().expect("job");
         assert_eq!(lease.job, job("d1"));
         assert_eq!(lease.attempt, 1);
-        assert_eq!((len(&q, "queue").await, len(&q, "processing").await), (0, 1));
+        assert_eq!(
+            (len(&q, "queue").await, len(&q, "processing").await),
+            (0, 1)
+        );
         q.ack(&lease).await.unwrap();
         assert_eq!(len(&q, "processing").await, 0);
         cleanup(&q).await;
@@ -368,8 +413,18 @@ mod tests {
         let out = q.retry(&lease, Duration::from_millis(800)).await.unwrap();
         assert_eq!(out, RetryOutcome::Retried);
         assert_eq!((len(&q, "processing").await, zlen(&q).await), (0, 1));
-        assert!(q.reserve(Duration::from_millis(200)).await.unwrap().is_none(), "too early");
-        let again = q.reserve(Duration::from_secs(3)).await.unwrap().expect("due now");
+        assert!(
+            q.reserve(Duration::from_millis(200))
+                .await
+                .unwrap()
+                .is_none(),
+            "too early"
+        );
+        let again = q
+            .reserve(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .expect("due now");
         assert_eq!((again.job.delivery_id.as_str(), again.attempt), ("d1", 2));
         cleanup(&q).await;
     }
@@ -380,12 +435,25 @@ mod tests {
         let (q, _) = queue("dead", 2).await;
         q.enqueue(job("d1")).await.unwrap();
         let first = q.reserve(SHORT).await.unwrap().unwrap();
-        assert_eq!(q.retry(&first, Duration::ZERO).await.unwrap(), RetryOutcome::Retried);
+        assert_eq!(
+            q.retry(&first, Duration::ZERO).await.unwrap(),
+            RetryOutcome::Retried
+        );
         let second = q.reserve(Duration::from_secs(2)).await.unwrap().unwrap();
         assert_eq!(second.attempt, 2);
-        assert_eq!(q.retry(&second, Duration::ZERO).await.unwrap(), RetryOutcome::DeadLettered);
+        assert_eq!(
+            q.retry(&second, Duration::ZERO).await.unwrap(),
+            RetryOutcome::DeadLettered
+        );
         assert_eq!(q.dead_letters().await.unwrap(), vec![job("d1")]);
-        assert_eq!((len(&q, "queue").await, len(&q, "processing").await, zlen(&q).await), (0, 0, 0));
+        assert_eq!(
+            (
+                len(&q, "queue").await,
+                len(&q, "processing").await,
+                zlen(&q).await
+            ),
+            (0, 0, 0)
+        );
         cleanup(&q).await;
     }
 
@@ -411,7 +479,11 @@ mod tests {
         q.retry(&lease, Duration::from_millis(500)).await.unwrap();
         drop(q); // process "restarts"
         let fresh = RedisQueue::new(conn().await, &p, 3);
-        let again = fresh.reserve(Duration::from_secs(3)).await.unwrap().expect("retry kept");
+        let again = fresh
+            .reserve(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .expect("retry kept");
         assert_eq!(again.attempt, 2);
         cleanup(&fresh).await;
     }
@@ -421,12 +493,25 @@ mod tests {
     async fn unparseable_entries_are_quarantined_not_blocking() {
         let (q, _) = queue("poison", 3).await;
         let mut c = q.conn.clone();
-        let _: u64 = redis::cmd("RPUSH").arg(q.key("queue")).arg("not json").query_async(&mut c).await.unwrap();
+        let _: u64 = redis::cmd("RPUSH")
+            .arg(q.key("queue"))
+            .arg("not json")
+            .query_async(&mut c)
+            .await
+            .unwrap();
         q.enqueue(job("good")).await.unwrap();
-        let lease = q.reserve(SHORT).await.unwrap().expect("good job still served");
+        let lease = q
+            .reserve(SHORT)
+            .await
+            .unwrap()
+            .expect("good job still served");
         assert_eq!(lease.job.delivery_id, "good");
         assert_eq!(len(&q, "dead").await, 1);
-        assert_eq!(len(&q, "processing").await, 1, "only the good job is in flight");
+        assert_eq!(
+            len(&q, "processing").await,
+            1,
+            "only the good job is in flight"
+        );
         cleanup(&q).await;
     }
 
@@ -436,12 +521,22 @@ mod tests {
         let p = prefix("store");
         let store = RedisDeliveryStore::new(conn().await, &p);
         assert!(store.first_seen("x").await.unwrap());
-        assert!(!store.first_seen("x").await.unwrap(), "second sighting is a duplicate");
+        assert!(
+            !store.first_seen("x").await.unwrap(),
+            "second sighting is a duplicate"
+        );
         let mut c = conn().await;
-        let ttl: i64 = redis::cmd("TTL").arg(store.key("x")).query_async(&mut c).await.unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(store.key("x"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
         assert!(ttl > 0 && ttl <= DELIVERY_TTL_SECS as i64, "ttl was {ttl}");
         store.release("x").await.unwrap();
-        assert!(store.first_seen("x").await.unwrap(), "released id is accepted again");
+        assert!(
+            store.first_seen("x").await.unwrap(),
+            "released id is accepted again"
+        );
         store.release("x").await.unwrap();
     }
 

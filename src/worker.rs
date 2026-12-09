@@ -7,10 +7,17 @@ use serde::Deserialize;
 use crate::ports::{InstallationTokens, Job, PortError, PrApi, PrInput, Summarizer};
 
 /// Hidden marker that identifies the bot's single summary comment.
-pub const MARKER: &str = "<!-- gh-bot:summary -->";
+pub const MARKER: &str = "<!-- fxck-bot:summary -->";
 /// Only these labels can ever be applied, whatever the model returns.
-pub const ALLOWED_LABELS: &[&str] =
-    &["bug", "feature", "docs", "refactor", "tests", "chore", "dependencies"];
+pub const ALLOWED_LABELS: &[&str] = &[
+    "bug",
+    "feature",
+    "docs",
+    "refactor",
+    "tests",
+    "chore",
+    "dependencies",
+];
 pub const MAX_DIFF_CHARS: usize = 60_000;
 const HANDLED_ACTIONS: &[&str] = &["opened", "synchronize", "reopened"];
 
@@ -159,23 +166,50 @@ mod tests {
             self.calls.lock().unwrap().push("diff".into());
             Ok("diff --git a/x b/x\n+hello\n".into())
         }
-        async fn find_comment(&self, _t: &str, _r: &str, _n: u64, m: &str) -> Result<Option<u64>, PortError> {
+        async fn find_comment(
+            &self,
+            _t: &str,
+            _r: &str,
+            _n: u64,
+            m: &str,
+        ) -> Result<Option<u64>, PortError> {
             assert_eq!(m, MARKER);
             self.calls.lock().unwrap().push("find".into());
             Ok(self.existing_comment)
         }
-        async fn create_comment(&self, _t: &str, _r: &str, _n: u64, b: &str) -> Result<(), PortError> {
+        async fn create_comment(
+            &self,
+            _t: &str,
+            _r: &str,
+            _n: u64,
+            b: &str,
+        ) -> Result<(), PortError> {
             self.calls.lock().unwrap().push("create".into());
             self.bodies.lock().unwrap().push(b.into());
             Ok(())
         }
-        async fn update_comment(&self, _t: &str, _r: &str, id: u64, b: &str) -> Result<(), PortError> {
+        async fn update_comment(
+            &self,
+            _t: &str,
+            _r: &str,
+            id: u64,
+            b: &str,
+        ) -> Result<(), PortError> {
             self.calls.lock().unwrap().push(format!("update:{id}"));
             self.bodies.lock().unwrap().push(b.into());
             Ok(())
         }
-        async fn add_labels(&self, _t: &str, _r: &str, _n: u64, l: &[String]) -> Result<(), PortError> {
-            self.calls.lock().unwrap().push(format!("labels:{}", l.join(",")));
+        async fn add_labels(
+            &self,
+            _t: &str,
+            _r: &str,
+            _n: u64,
+            l: &[String],
+        ) -> Result<(), PortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("labels:{}", l.join(",")));
             Ok(())
         }
     }
@@ -197,7 +231,10 @@ mod tests {
     impl Summarizer for FakeSummarizer {
         async fn summarize(&self, input: &PrInput) -> Result<crate::ports::Summary, PortError> {
             *self.seen.lock().unwrap() = Some(input.clone());
-            Ok(crate::ports::Summary { summary: "Adds hello.".into(), labels: self.labels.clone() })
+            Ok(crate::ports::Summary {
+                summary: "Adds hello.".into(),
+                labels: self.labels.clone(),
+            })
         }
     }
 
@@ -206,7 +243,14 @@ mod tests {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             seen: Mutex::new(None),
         });
-        (Worker { tokens: Arc::new(FakeTokens), api, summarizer: s.clone() }, s)
+        (
+            Worker {
+                tokens: Arc::new(FakeTokens),
+                api,
+                summarizer: s.clone(),
+            },
+            s,
+        )
     }
 
     fn job(action: &str, sender_type: &str) -> Job {
@@ -217,7 +261,11 @@ mod tests {
             "repository": {"full_name": "octo/repo"},
             "pull_request": {"number": 7, "title": "Add hello", "body": null}
         });
-        Job { delivery_id: "d".into(), event: "pull_request".into(), payload: payload.to_string().into_bytes() }
+        Job {
+            delivery_id: "d".into(),
+            event: "pull_request".into(),
+            payload: payload.to_string().into_bytes(),
+        }
     }
 
     #[tokio::test]
@@ -225,9 +273,18 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         let (w, _) = worker(api.clone(), &["feature", "tests"]);
         let out = w.handle(&job("opened", "User")).await.unwrap();
-        assert_eq!(out, Outcome::Posted { created: true, labels: vec!["feature".into(), "tests".into()] });
+        assert_eq!(
+            out,
+            Outcome::Posted {
+                created: true,
+                labels: vec!["feature".into(), "tests".into()]
+            }
+        );
         let calls = api.calls.lock().unwrap().clone();
-        assert_eq!(calls, vec!["diff", "find", "create", "labels:feature,tests"]);
+        assert_eq!(
+            calls,
+            vec!["diff", "find", "create", "labels:feature,tests"]
+        );
         let body = api.bodies.lock().unwrap()[0].clone();
         assert!(body.starts_with(MARKER));
         assert!(body.contains("Adds hello."));
@@ -235,10 +292,19 @@ mod tests {
 
     #[tokio::test]
     async fn synchronize_updates_existing_comment_instead_of_creating_another() {
-        let api = Arc::new(FakeApi { existing_comment: Some(555), ..Default::default() });
+        let api = Arc::new(FakeApi {
+            existing_comment: Some(555),
+            ..Default::default()
+        });
         let (w, _) = worker(api.clone(), &["bug"]);
         let out = w.handle(&job("synchronize", "User")).await.unwrap();
-        assert_eq!(out, Outcome::Posted { created: false, labels: vec!["bug".into()] });
+        assert_eq!(
+            out,
+            Outcome::Posted {
+                created: false,
+                labels: vec!["bug".into()]
+            }
+        );
         let calls = api.calls.lock().unwrap().clone();
         assert!(calls.contains(&"update:555".to_string()));
         assert!(!calls.contains(&"create".to_string()));
@@ -268,9 +334,18 @@ mod tests {
     #[tokio::test]
     async fn labels_outside_the_allow_list_and_duplicates_are_dropped() {
         let api = Arc::new(FakeApi::default());
-        let (w, _) = worker(api.clone(), &["admin", "bug", "bug", "Bug", "security-override"]);
+        let (w, _) = worker(
+            api.clone(),
+            &["admin", "bug", "bug", "Bug", "security-override"],
+        );
         let out = w.handle(&job("opened", "User")).await.unwrap();
-        assert_eq!(out, Outcome::Posted { created: true, labels: vec!["bug".into()] });
+        assert_eq!(
+            out,
+            Outcome::Posted {
+                created: true,
+                labels: vec!["bug".into()]
+            }
+        );
     }
 
     #[tokio::test]
@@ -278,7 +353,13 @@ mod tests {
         let api = Arc::new(FakeApi::default());
         let (w, _) = worker(api.clone(), &["admin"]);
         w.handle(&job("opened", "User")).await.unwrap();
-        assert!(!api.calls.lock().unwrap().iter().any(|c| c.starts_with("labels")));
+        assert!(
+            !api.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("labels"))
+        );
     }
 
     #[tokio::test]
@@ -296,7 +377,11 @@ mod tests {
     async fn malformed_payload_is_a_payload_error() {
         let api = Arc::new(FakeApi::default());
         let (w, _) = worker(api, &[]);
-        let bad = Job { delivery_id: "d".into(), event: "pull_request".into(), payload: b"{nope".to_vec() };
+        let bad = Job {
+            delivery_id: "d".into(),
+            event: "pull_request".into(),
+            payload: b"{nope".to_vec(),
+        };
         assert!(matches!(w.handle(&bad).await, Err(WorkerError::Payload(_))));
     }
 

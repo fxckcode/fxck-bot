@@ -1,0 +1,7 @@
+target/
+.git/
+.env
+*.pem
+.atl/
+Dockerfile*
+docker-compose.override.yml

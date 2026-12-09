@@ -66,7 +66,10 @@ impl Summarizer for AnthropicSummarizer {
         if !status.is_success() {
             return Err(PortError(format!("anthropic returned {status}")));
         }
-        let msg: MessageResponse = res.json().await.map_err(|_| PortError("anthropic response not understood".into()))?;
+        let msg: MessageResponse = res
+            .json()
+            .await
+            .map_err(|_| PortError("anthropic response not understood".into()))?;
         let text = msg
             .content
             .into_iter()
@@ -84,7 +87,11 @@ mod tests {
     use axum::http::StatusCode;
 
     fn input() -> PrInput {
-        PrInput { title: "Fix crash".into(), body: "b".into(), diff: "+x".into() }
+        PrInput {
+            title: "Fix crash".into(),
+            body: "b".into(),
+            diff: "+x".into(),
+        }
     }
 
     #[tokio::test]
@@ -93,7 +100,13 @@ mod tests {
         let (base, log) = mock(move |_| (StatusCode::OK, reply.to_string())).await;
         let s = AnthropicSummarizer::new("k-123", "claude-haiku-5-5", &base).unwrap();
         let out = s.summarize(&input()).await.unwrap();
-        assert_eq!(out, Summary { summary: "Fixes crash.".into(), labels: vec!["bug".into()] });
+        assert_eq!(
+            out,
+            Summary {
+                summary: "Fixes crash.".into(),
+                labels: vec!["bug".into()]
+            }
+        );
 
         let req = log.lock().unwrap()[0].clone();
         assert_eq!(req.method, "POST");
@@ -120,7 +133,13 @@ mod tests {
 
     #[tokio::test]
     async fn reply_without_text_block_is_an_error() {
-        let (base, _) = mock(|_| (StatusCode::OK, r#"{"content":[{"type":"tool_use"}]}"#.into())).await;
+        let (base, _) = mock(|_| {
+            (
+                StatusCode::OK,
+                r#"{"content":[{"type":"tool_use"}]}"#.into(),
+            )
+        })
+        .await;
         let s = AnthropicSummarizer::new("k", "m", &base).unwrap();
         assert!(s.summarize(&input()).await.is_err());
     }

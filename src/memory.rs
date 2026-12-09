@@ -36,7 +36,12 @@ pub struct InMemoryQueue {
 impl InMemoryQueue {
     pub fn new(max_attempts: u32) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { tx, rx: tokio::sync::Mutex::new(rx), max_attempts, dead: Mutex::default() }
+        Self {
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            max_attempts,
+            dead: Mutex::default(),
+        }
     }
 
     /// Jobs that exhausted their attempts.
@@ -47,20 +52,30 @@ impl InMemoryQueue {
     /// Non-blocking reserve, handy in tests.
     pub fn try_reserve(&self) -> Option<Lease> {
         let (job, attempt) = self.rx.try_lock().ok()?.try_recv().ok()?;
-        Some(Lease { job, attempt, token: String::new() })
+        Some(Lease {
+            job,
+            attempt,
+            token: String::new(),
+        })
     }
 }
 
 #[async_trait]
 impl JobQueue for InMemoryQueue {
     async fn enqueue(&self, job: Job) -> Result<(), PortError> {
-        self.tx.send((job, 1)).map_err(|_| PortError("queue closed".into()))
+        self.tx
+            .send((job, 1))
+            .map_err(|_| PortError("queue closed".into()))
     }
 
     async fn reserve(&self, wait: Duration) -> Result<Option<Lease>, PortError> {
         let mut rx = self.rx.lock().await;
         match tokio::time::timeout(wait, rx.recv()).await {
-            Ok(Some((job, attempt))) => Ok(Some(Lease { job, attempt, token: String::new() })),
+            Ok(Some((job, attempt))) => Ok(Some(Lease {
+                job,
+                attempt,
+                token: String::new(),
+            })),
             _ => Ok(None),
         }
     }

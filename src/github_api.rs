@@ -25,7 +25,11 @@ impl GithubRest {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| PortError(e.to_string()))?;
-        Ok(Self { http, base: base.trim_end_matches('/').to_owned(), bot_login: bot_login.to_owned() })
+        Ok(Self {
+            http,
+            base: base.trim_end_matches('/').to_owned(),
+            bot_login: bot_login.to_owned(),
+        })
     }
 
     fn request(&self, method: Method, path: &str, token: &str, accept: &str) -> RequestBuilder {
@@ -34,11 +38,14 @@ impl GithubRest {
             .bearer_auth(token)
             .header("accept", accept)
             .header("x-github-api-version", "2022-11-28")
-            .header("user-agent", "gh-bot")
+            .header("user-agent", "fxck-bot")
     }
 
     async fn send(rb: RequestBuilder) -> Result<Response, PortError> {
-        let res = rb.send().await.map_err(|e| PortError(format!("github request failed: {}", e.without_url())))?;
+        let res = rb
+            .send()
+            .await
+            .map_err(|e| PortError(format!("github request failed: {}", e.without_url())))?;
         let status = res.status();
         if status.is_success() {
             Ok(res)
@@ -54,13 +61,18 @@ fn valid_repo(repo: &str) -> bool {
         !s.is_empty()
             && s != "."
             && s != ".."
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     matches!(repo.split_once('/'), Some((o, n)) if ok(o) && ok(n))
 }
 
 fn check_repo(repo: &str) -> Result<(), PortError> {
-    if valid_repo(repo) { Ok(()) } else { Err(PortError("invalid repository name".into())) }
+    if valid_repo(repo) {
+        Ok(())
+    } else {
+        Err(PortError("invalid repository name".into()))
+    }
 }
 
 const JSON: &str = "application/vnd.github+json";
@@ -81,14 +93,30 @@ struct CommentUser {
 impl PrApi for GithubRest {
     async fn diff(&self, token: &str, repo: &str, number: u64) -> Result<String, PortError> {
         check_repo(repo)?;
-        let rb = self.request(Method::GET, &format!("/repos/{repo}/pulls/{number}"), token, "application/vnd.github.diff");
-        Self::send(rb).await?.text().await.map_err(|e| PortError(e.without_url().to_string()))
+        let rb = self.request(
+            Method::GET,
+            &format!("/repos/{repo}/pulls/{number}"),
+            token,
+            "application/vnd.github.diff",
+        );
+        Self::send(rb)
+            .await?
+            .text()
+            .await
+            .map_err(|e| PortError(e.without_url().to_string()))
     }
 
-    async fn find_comment(&self, token: &str, repo: &str, number: u64, marker: &str) -> Result<Option<u64>, PortError> {
+    async fn find_comment(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        marker: &str,
+    ) -> Result<Option<u64>, PortError> {
         check_repo(repo)?;
         for page in 1..=MAX_COMMENT_PAGES {
-            let path = format!("/repos/{repo}/issues/{number}/comments?per_page={PER_PAGE}&page={page}");
+            let path =
+                format!("/repos/{repo}/issues/{number}/comments?per_page={PER_PAGE}&page={page}");
             let comments: Vec<Comment> = Self::send(self.request(Method::GET, &path, token, JSON))
                 .await?
                 .json()
@@ -106,18 +134,38 @@ impl PrApi for GithubRest {
             }
         }
         // Not finding the marker here would make the caller post a duplicate comment.
-        Err(PortError(format!("too many comments to search (more than {} on #{number})", MAX_COMMENT_PAGES as usize * PER_PAGE)))
+        Err(PortError(format!(
+            "too many comments to search (more than {} on #{number})",
+            MAX_COMMENT_PAGES as usize * PER_PAGE
+        )))
     }
 
-    async fn create_comment(&self, token: &str, repo: &str, number: u64, body: &str) -> Result<(), PortError> {
+    async fn create_comment(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<(), PortError> {
         check_repo(repo)?;
         let rb = self
-            .request(Method::POST, &format!("/repos/{repo}/issues/{number}/comments"), token, JSON)
+            .request(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                token,
+                JSON,
+            )
             .json(&serde_json::json!({ "body": body }));
         Self::send(rb).await.map(drop)
     }
 
-    async fn update_comment(&self, token: &str, repo: &str, comment_id: u64, body: &str) -> Result<(), PortError> {
+    async fn update_comment(
+        &self,
+        token: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), PortError> {
         check_repo(repo)?;
         // Defense in depth: never edit a comment unless this app wrote it, whatever id we were given.
         let path = format!("/repos/{repo}/issues/comments/{comment_id}");
@@ -127,18 +175,36 @@ impl PrApi for GithubRest {
             .await
             .map_err(|_| PortError("github comment not understood".into()))?;
         if existing.user.as_ref().map(|u| u.login.as_str()) != Some(self.bot_login.as_str()) {
-            return Err(PortError(format!("comment {comment_id} is not authored by this app")));
+            return Err(PortError(format!(
+                "comment {comment_id} is not authored by this app"
+            )));
         }
         let rb = self
-            .request(Method::PATCH, &format!("/repos/{repo}/issues/comments/{comment_id}"), token, JSON)
+            .request(
+                Method::PATCH,
+                &format!("/repos/{repo}/issues/comments/{comment_id}"),
+                token,
+                JSON,
+            )
             .json(&serde_json::json!({ "body": body }));
         Self::send(rb).await.map(drop)
     }
 
-    async fn add_labels(&self, token: &str, repo: &str, number: u64, labels: &[String]) -> Result<(), PortError> {
+    async fn add_labels(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<(), PortError> {
         check_repo(repo)?;
         let rb = self
-            .request(Method::POST, &format!("/repos/{repo}/issues/{number}/labels"), token, JSON)
+            .request(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/labels"),
+                token,
+                JSON,
+            )
             .json(&serde_json::json!({ "labels": labels }));
         Self::send(rb).await.map(drop)
     }
@@ -166,7 +232,10 @@ mod tests {
         let out = api(&base).diff("tok", "octo/repo", 7).await.unwrap();
         assert_eq!(out, "diff --git");
         let r = log.lock().unwrap()[0].clone();
-        assert_eq!((r.method.as_str(), r.path_and_query.as_str()), ("GET", "/repos/octo/repo/pulls/7"));
+        assert_eq!(
+            (r.method.as_str(), r.path_and_query.as_str()),
+            ("GET", "/repos/octo/repo/pulls/7")
+        );
         assert_eq!(r.headers["accept"], "application/vnd.github.diff");
         assert_eq!(r.headers["authorization"], "Bearer tok");
         assert_eq!(r.headers["x-github-api-version"], "2022-11-28");
@@ -181,13 +250,25 @@ mod tests {
             comment(4, &format!("{MARKER} real"), "my-app[bot]"),
         ]);
         let (base, _) = mock(move |_| (StatusCode::OK, page.to_string())).await;
-        assert_eq!(api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap(), Some(4));
+        assert_eq!(
+            api(&base)
+                .find_comment("t", "o/r", 1, MARKER)
+                .await
+                .unwrap(),
+            Some(4)
+        );
     }
 
     #[tokio::test]
     async fn find_comment_returns_none_when_absent() {
         let (base, _) = mock(|_| (StatusCode::OK, "[]".into())).await;
-        assert_eq!(api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap(), None);
+        assert_eq!(
+            api(&base)
+                .find_comment("t", "o/r", 1, MARKER)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -196,15 +277,27 @@ mod tests {
         let full = serde_json::Value::Array(full).to_string();
         let second = serde_json::json!([comment(500, MARKER, "my-app[bot]")]).to_string();
         let (base, log) = mock(move |c| {
-            if c.path_and_query.ends_with("&page=1") { (StatusCode::OK, full.clone()) } else { (StatusCode::OK, second.clone()) }
+            if c.path_and_query.ends_with("&page=1") {
+                (StatusCode::OK, full.clone())
+            } else {
+                (StatusCode::OK, second.clone())
+            }
         })
         .await;
-        assert_eq!(api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap(), Some(500));
+        assert_eq!(
+            api(&base)
+                .find_comment("t", "o/r", 1, MARKER)
+                .await
+                .unwrap(),
+            Some(500)
+        );
         assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     /// Mock where GET of a comment returns one authored by `author`, everything else is `{}`.
-    fn comment_owner_mock(author: &'static str) -> impl Fn(&crate::testutil::Captured) -> (StatusCode, String) {
+    fn comment_owner_mock(
+        author: &'static str,
+    ) -> impl Fn(&crate::testutil::Captured) -> (StatusCode, String) {
         move |c| {
             if c.method == "GET" {
                 (StatusCode::OK, comment(55, "body", author).to_string())
@@ -220,9 +313,14 @@ mod tests {
         let a = api(&base);
         a.create_comment("t", "o/r", 7, "hi").await.unwrap();
         a.update_comment("t", "o/r", 55, "yo").await.unwrap();
-        a.add_labels("t", "o/r", 7, &["bug".into(), "tests".into()]).await.unwrap();
+        a.add_labels("t", "o/r", 7, &["bug".into(), "tests".into()])
+            .await
+            .unwrap();
         let l = log.lock().unwrap().clone();
-        let seen: Vec<_> = l.iter().map(|r| (r.method.as_str(), r.path_and_query.as_str())).collect();
+        let seen: Vec<_> = l
+            .iter()
+            .map(|r| (r.method.as_str(), r.path_and_query.as_str()))
+            .collect();
         assert_eq!(
             seen,
             [
@@ -240,16 +338,30 @@ mod tests {
     #[tokio::test]
     async fn update_comment_refuses_comments_authored_by_someone_else() {
         let (base, log) = mock(comment_owner_mock("mallory")).await;
-        let err = api(&base).update_comment("t", "o/r", 55, "x").await.unwrap_err().to_string();
+        let err = api(&base)
+            .update_comment("t", "o/r", 55, "x")
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not authored by this app"), "{err}");
-        let methods: Vec<_> = log.lock().unwrap().iter().map(|r| r.method.clone()).collect();
+        let methods: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.method.clone())
+            .collect();
         assert_eq!(methods, ["GET"], "must not PATCH a foreign comment");
     }
 
     #[tokio::test]
     async fn update_comment_fails_when_the_comment_cannot_be_read() {
         let (base, log) = mock(|_| (StatusCode::NOT_FOUND, "{}".into())).await;
-        assert!(api(&base).update_comment("t", "o/r", 55, "x").await.is_err());
+        assert!(
+            api(&base)
+                .update_comment("t", "o/r", 55, "x")
+                .await
+                .is_err()
+        );
         assert_eq!(log.lock().unwrap().len(), 1, "no PATCH after a failed read");
     }
 
@@ -260,19 +372,36 @@ mod tests {
 
     #[tokio::test]
     async fn find_comment_finds_the_marker_on_a_late_page() {
-        let (full, late) = (full_page_without_marker(), serde_json::json!([comment(900, MARKER, "my-app[bot]")]).to_string());
+        let (full, late) = (
+            full_page_without_marker(),
+            serde_json::json!([comment(900, MARKER, "my-app[bot]")]).to_string(),
+        );
         let (base, _) = mock(move |c| {
-            if c.path_and_query.ends_with("&page=25") { (StatusCode::OK, late.clone()) } else { (StatusCode::OK, full.clone()) }
+            if c.path_and_query.ends_with("&page=25") {
+                (StatusCode::OK, late.clone())
+            } else {
+                (StatusCode::OK, full.clone())
+            }
         })
         .await;
-        assert_eq!(api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap(), Some(900));
+        assert_eq!(
+            api(&base)
+                .find_comment("t", "o/r", 1, MARKER)
+                .await
+                .unwrap(),
+            Some(900)
+        );
     }
 
     #[tokio::test]
     async fn find_comment_errors_instead_of_hiding_the_marker_behind_the_page_cap() {
         let full = full_page_without_marker();
         let (base, log) = mock(move |_| (StatusCode::OK, full.clone())).await;
-        let err = api(&base).find_comment("t", "o/r", 1, MARKER).await.unwrap_err().to_string();
+        let err = api(&base)
+            .find_comment("t", "o/r", 1, MARKER)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("too many comments"), "{err}");
         assert_eq!(log.lock().unwrap().len(), MAX_COMMENT_PAGES as usize);
     }
@@ -280,7 +409,11 @@ mod tests {
     #[tokio::test]
     async fn errors_report_status_only_and_never_the_token() {
         let (base, _) = mock(|_| (StatusCode::FORBIDDEN, "token-leak".into())).await;
-        let err = api(&base).create_comment("super-secret", "o/r", 1, "x").await.unwrap_err().to_string();
+        let err = api(&base)
+            .create_comment("super-secret", "o/r", 1, "x")
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("403"));
         assert!(!err.contains("super-secret") && !err.contains("token-leak"));
     }
@@ -289,8 +422,13 @@ mod tests {
     async fn malformed_repo_names_never_reach_the_network() {
         let (base, log) = mock(|_| (StatusCode::OK, "{}".into())).await;
         let a = api(&base);
-        for bad in ["", "noslash", "a/b/c", "../x", "a/..", "a/b c", "a/b?x=1", "/b", "a/"] {
-            assert!(a.add_labels("t", bad, 1, &[]).await.is_err(), "{bad:?} should be rejected");
+        for bad in [
+            "", "noslash", "a/b/c", "../x", "a/..", "a/b c", "a/b?x=1", "/b", "a/",
+        ] {
+            assert!(
+                a.add_labels("t", bad, 1, &[]).await.is_err(),
+                "{bad:?} should be rejected"
+            );
         }
         assert!(log.lock().unwrap().is_empty());
     }

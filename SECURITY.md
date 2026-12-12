@@ -1,0 +1,13 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please do not report security vulnerabilities in public issues. Contact the repository owner privately through GitHub so the report can be assessed before details are disclosed publicly. Include the affected version or commit, impact, and steps to reproduce when safe to do so.
+
+## Deployment notes
+
+- Keep `.env` and the GitHub App private key outside source control.
+- The container runs as UID/GID `10001:10001`. Make the host private key owned by that identity and readable only by its owner (`sudo chown 10001:10001 /path/to/github-app.pem && sudo chmod 600 /path/to/github-app.pem`); mount it read-only. Never run the bot container as `0:0`.
+- Grant the GitHub App only the repository permissions listed in the README.
+- Keep the bot and Redis ports bound to loopback behind an HTTPS reverse proxy.
+- Rotate exposed credentials promptly and review webhook delivery logs after a suspected compromise.

@@ -7,7 +7,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 
 use crate::{
@@ -27,6 +27,7 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(|| async { (StatusCode::OK, "ok") }))
         .route("/webhook", post(handle))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -100,6 +101,22 @@ mod tests {
 
     const SECRET: &[u8] = b"test-secret";
 
+    #[tokio::test]
+    async fn health_is_public_and_returns_ok() {
+        let (app, rx) = app();
+        let res = app
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.as_ref(), b"ok");
+        assert!(rx.try_reserve().is_none());
+    }
+
     fn app() -> (Router, Arc<InMemoryQueue>) {
         let queue = Arc::new(InMemoryQueue::new(3));
         let state = AppState {
@@ -147,7 +164,12 @@ mod tests {
         let body = b"{}";
         let bad = app
             .clone()
-            .oneshot(request("pull_request", "d1", body, Some("sha256=00".into())))
+            .oneshot(request(
+                "pull_request",
+                "d1",
+                body,
+                Some("sha256=00".into()),
+            ))
             .await
             .unwrap();
         let missing = app
@@ -198,7 +220,10 @@ mod tests {
             .header("x-hub-signature-256", sign(body))
             .body(Body::from(body.to_vec()))
             .unwrap();
-        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

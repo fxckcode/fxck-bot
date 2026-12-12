@@ -42,7 +42,10 @@ pub struct TokenCache<S> {
 
 impl<S: TokenSource> TokenCache<S> {
     pub fn new(source: S) -> Self {
-        Self { source, slots: Mutex::new(HashMap::new()) }
+        Self {
+            source,
+            slots: Mutex::new(HashMap::new()),
+        }
     }
 
     pub async fn get(&self, installation_id: i64) -> Result<String, AuthError> {
@@ -65,7 +68,10 @@ impl<S: TokenSource> TokenCache<S> {
         }
 
         let token = self.source.fetch(installation_id).await?;
-        *guard = Some(Cached { token: token.clone(), refresh_at: Instant::now() + REFRESH_AFTER });
+        *guard = Some(Cached {
+            token: token.clone(),
+            refresh_at: Instant::now() + REFRESH_AFTER,
+        });
         Ok(token)
     }
 }
@@ -82,7 +88,11 @@ pub struct JwtClaims {
 /// Claims for the GitHub App JWT. `iat` is backdated 60 s to tolerate clock
 /// drift; `exp` is 9 minutes ahead (GitHub's maximum is 10).
 pub fn jwt_claims(app_id: &str, now_unix: u64) -> JwtClaims {
-    JwtClaims { iat: now_unix - 60, exp: now_unix + 9 * 60, iss: app_id.to_owned() }
+    JwtClaims {
+        iat: now_unix - 60,
+        exp: now_unix + 9 * 60,
+        iss: app_id.to_owned(),
+    }
 }
 
 // ---- Real source (GitHub REST) --------------------------------------------
@@ -102,7 +112,12 @@ impl GithubAppSource {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| AuthError::Http(e.to_string()))?;
-        Ok(Self { app_id: app_id.to_owned(), key, http, api_base: api_base.trim_end_matches('/').to_owned() })
+        Ok(Self {
+            app_id: app_id.to_owned(),
+            key,
+            http,
+            api_base: api_base.trim_end_matches('/').to_owned(),
+        })
     }
 
     fn app_jwt(&self) -> Result<String, AuthError> {
@@ -127,14 +142,17 @@ struct AccessTokenResponse {
 #[async_trait]
 impl TokenSource for GithubAppSource {
     async fn fetch(&self, installation_id: i64) -> Result<String, AuthError> {
-        let url = format!("{}/app/installations/{installation_id}/access_tokens", self.api_base);
+        let url = format!(
+            "{}/app/installations/{installation_id}/access_tokens",
+            self.api_base
+        );
         let res = self
             .http
             .post(url)
             .bearer_auth(self.app_jwt()?)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
-            .header("user-agent", "gh-bot")
+            .header("user-agent", "fxck-bot")
             .send()
             .await
             .map_err(|e| AuthError::Http(e.to_string()))?;
@@ -142,8 +160,10 @@ impl TokenSource for GithubAppSource {
         if !status.is_success() {
             return Err(AuthError::Http(format!("access_tokens returned {status}")));
         }
-        let body: AccessTokenResponse =
-            res.json().await.map_err(|e| AuthError::Http(e.to_string()))?;
+        let body: AccessTokenResponse = res
+            .json()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
         Ok(body.token)
     }
 }
@@ -151,7 +171,9 @@ impl TokenSource for GithubAppSource {
 #[async_trait]
 impl<S: TokenSource> crate::ports::InstallationTokens for TokenCache<S> {
     async fn token(&self, installation_id: i64) -> Result<String, crate::ports::PortError> {
-        self.get(installation_id).await.map_err(|e| crate::ports::PortError(e.to_string()))
+        self.get(installation_id)
+            .await
+            .map_err(|e| crate::ports::PortError(e.to_string()))
     }
 }
 
@@ -215,7 +237,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn concurrent_callers_share_one_refresh() {
-        let src = FakeSource { delay: Duration::from_secs(1), ..Default::default() };
+        let src = FakeSource {
+            delay: Duration::from_secs(1),
+            ..Default::default()
+        };
         let c = TokenCache::new(src);
         let results = futures::future::join_all((0..10).map(|_| c.get(7))).await;
         assert!(results.iter().all(|r| r.as_ref().unwrap() == "tok-7-0"));
@@ -224,7 +249,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failures_are_not_cached() {
-        let c = TokenCache::new(FakeSource { fail_first: true, ..Default::default() });
+        let c = TokenCache::new(FakeSource {
+            fail_first: true,
+            ..Default::default()
+        });
         assert!(c.get(1).await.is_err());
         assert_eq!(c.get(1).await.unwrap(), "tok-1-1");
     }
@@ -232,7 +260,17 @@ mod tests {
     #[test]
     fn jwt_claims_are_backdated_and_short_lived() {
         let c = jwt_claims("12345", 1_000_000);
-        assert_eq!(c, JwtClaims { iat: 999_940, exp: 1_000_540, iss: "12345".into() });
-        assert!(c.exp - c.iat <= 10 * 60, "GitHub rejects JWTs valid for more than 10 minutes");
+        assert_eq!(
+            c,
+            JwtClaims {
+                iat: 999_940,
+                exp: 1_000_540,
+                iss: "12345".into()
+            }
+        );
+        assert!(
+            c.exp - c.iat <= 10 * 60,
+            "GitHub rejects JWTs valid for more than 10 minutes"
+        );
     }
 }

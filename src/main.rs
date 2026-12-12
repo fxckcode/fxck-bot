@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gh_bot::{
+use fxck_bot::{
     anthropic::AnthropicSummarizer,
     github_api::GithubRest,
     github_auth::{GithubAppSource, TokenCache},
@@ -21,7 +21,7 @@ const MAX_CONCURRENT_JOBS: usize = 4;
 /// Deliveries of one job before it is dead-lettered.
 const MAX_ATTEMPTS: u32 = 3;
 /// Key prefix for everything this bot stores in Redis.
-const REDIS_PREFIX: &str = "ghbot";
+const REDIS_PREFIX: &str = "fxckbot";
 
 fn env(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("{name} is not set"))
@@ -38,7 +38,9 @@ async fn main() -> Result<()> {
         .init();
 
     let webhook_secret = env("GITHUB_WEBHOOK_SECRET")?;
-    let port: u16 = env_or("PORT", "3000").parse().context("PORT must be a number")?;
+    let port: u16 = env_or("PORT", "3000")
+        .parse()
+        .context("PORT must be a number")?;
     let github_api = env_or("GITHUB_API_URL", "https://api.github.com");
 
     let key_path = env("GITHUB_PRIVATE_KEY_PATH")?;
@@ -55,20 +57,29 @@ async fn main() -> Result<()> {
         )?),
     });
 
-    let (queue, store): (Arc<dyn JobQueue>, Arc<dyn DeliveryStore>) = match std::env::var("REDIS_URL") {
-        Ok(url) => {
-            let conn = redis_adapters::connect(&url).await?;
-            let queue = RedisQueue::new(conn.clone(), REDIS_PREFIX, MAX_ATTEMPTS);
-            // Single consumer process: anything still "in flight" belongs to a crashed run.
-            let recovered = queue.recover_in_flight().await?;
-            tracing::info!(recovered, "using Redis for the queue and delivery dedupe");
-            (Arc::new(queue), Arc::new(RedisDeliveryStore::new(conn, REDIS_PREFIX)))
-        }
-        Err(_) => {
-            tracing::warn!("REDIS_URL not set: in-memory queue, jobs and dedupe state are lost on restart");
-            (Arc::new(InMemoryQueue::new(MAX_ATTEMPTS)), Arc::new(InMemoryDeliveryStore::default()))
-        }
-    };
+    let (queue, store): (Arc<dyn JobQueue>, Arc<dyn DeliveryStore>) =
+        match std::env::var("REDIS_URL") {
+            Ok(url) => {
+                let conn = redis_adapters::connect(&url).await?;
+                let queue = RedisQueue::new(conn.clone(), REDIS_PREFIX, MAX_ATTEMPTS);
+                // Single consumer process: anything still "in flight" belongs to a crashed run.
+                let recovered = queue.recover_in_flight().await?;
+                tracing::info!(recovered, "using Redis for the queue and delivery dedupe");
+                (
+                    Arc::new(queue),
+                    Arc::new(RedisDeliveryStore::new(conn, REDIS_PREFIX)),
+                )
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "REDIS_URL not set: in-memory queue, jobs and dedupe state are lost on restart"
+                );
+                (
+                    Arc::new(InMemoryQueue::new(MAX_ATTEMPTS)),
+                    Arc::new(InMemoryDeliveryStore::default()),
+                )
+            }
+        };
     let state = AppState {
         secret: Arc::from(webhook_secret.into_bytes()),
         store: store.clone(),

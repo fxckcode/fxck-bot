@@ -61,7 +61,9 @@ impl Runner {
         let permits = Arc::new(Semaphore::new(self.concurrency));
         while !stop.load(Ordering::SeqCst) {
             // Take a slot first so we never hold a lease we cannot work on yet.
-            let Ok(permit) = permits.clone().acquire_owned().await else { break };
+            let Ok(permit) = permits.clone().acquire_owned().await else {
+                break;
+            };
             let lease = match self.queue.reserve(self.poll).await {
                 Ok(Some(lease)) => lease,
                 Ok(None) => continue,
@@ -109,7 +111,11 @@ impl Ctx {
                 self.ack(&lease).await;
             }
             Err(WorkerError::Port(err)) => {
-                match self.queue.retry(&lease, (self.backoff)(lease.attempt)).await {
+                match self
+                    .queue
+                    .retry(&lease, (self.backoff)(lease.attempt))
+                    .await
+                {
                     Ok(RetryOutcome::Retried) => {
                         tracing::warn!(delivery_id = %id, attempt = lease.attempt, %err, "job failed, will retry");
                     }
@@ -120,7 +126,9 @@ impl Ctx {
                             tracing::error!(delivery_id = %id, err = %e, "could not release dedupe mark");
                         }
                     }
-                    Err(e) => tracing::error!(delivery_id = %id, err = %e, "retry scheduling failed"),
+                    Err(e) => {
+                        tracing::error!(delivery_id = %id, err = %e, "retry scheduling failed")
+                    }
                 }
             }
         }
@@ -192,7 +200,11 @@ mod tests {
     }
 
     fn job(id: &str) -> Job {
-        Job { delivery_id: id.into(), event: "pull_request".into(), payload: b"{}".to_vec() }
+        Job {
+            delivery_id: id.into(),
+            event: "pull_request".into(),
+            payload: b"{}".to_vec(),
+        }
     }
 
     fn backoff10(_: u32) -> Duration {
@@ -220,9 +232,19 @@ mod tests {
         };
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            runner.run(async move { let _ = rx.await; }).await;
+            runner
+                .run(async move {
+                    let _ = rx.await;
+                })
+                .await;
         });
-        Rig { queue, store, handler, stop, task }
+        Rig {
+            queue,
+            store,
+            handler,
+            stop,
+            task,
+        }
     }
 
     impl Rig {
@@ -244,12 +266,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn transient_failure_is_retried_after_the_backoff() {
-        let rig = start(Scripted::new(&[Step::Transient, Step::Ok], Duration::ZERO), 2, 3);
+        let rig = start(
+            Scripted::new(&[Step::Transient, Step::Ok], Duration::ZERO),
+            2,
+            3,
+        );
         rig.queue.enqueue(job("a")).await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(rig.handler.calls.load(Ordering::SeqCst), 2);
         let t = rig.handler.times.lock().unwrap().clone();
-        assert!(t[1] - t[0] >= Duration::from_secs(10), "retry came too early");
+        assert!(
+            t[1] - t[0] >= Duration::from_secs(10),
+            "retry came too early"
+        );
         assert!(rig.queue.dead_letters().is_empty());
         rig.finish().await;
     }
@@ -257,11 +286,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exhausted_attempts_dead_letter_and_release_the_dedupe_mark() {
         let rig = start(
-            Scripted::new(&[Step::Transient, Step::Transient, Step::Transient], Duration::ZERO),
+            Scripted::new(
+                &[Step::Transient, Step::Transient, Step::Transient],
+                Duration::ZERO,
+            ),
             2,
             3,
         );
-        assert!(rig.store.first_seen("a").await.unwrap(), "webhook marks it first");
+        assert!(
+            rig.store.first_seen("a").await.unwrap(),
+            "webhook marks it first"
+        );
         rig.queue.enqueue(job("a")).await.unwrap();
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert_eq!(rig.handler.calls.load(Ordering::SeqCst), 3);
@@ -303,6 +338,10 @@ mod tests {
         assert_eq!(rig.handler.running.load(Ordering::SeqCst), 1);
         let handler = rig.handler.clone();
         rig.finish().await; // returns only after the drain
-        assert_eq!(handler.finished.load(Ordering::SeqCst), 1, "in-flight job must complete");
+        assert_eq!(
+            handler.finished.load(Ordering::SeqCst),
+            1,
+            "in-flight job must complete"
+        );
     }
 }

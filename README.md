@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/banner.svg" width="1280" height="344" alt="fxck-bot banner">
+</p>
+
 # fxck-bot
 
 `fxck-bot` is a Rust GitHub App that summarizes and labels pull requests. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously. Redis persists queued work, retries, and delivery deduplication.

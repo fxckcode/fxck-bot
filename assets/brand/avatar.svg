@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">fxck-bot avatar</title>
+  <path fill="#141024" d="M0 0h128v128H0z"/>
+  <g transform="translate(-8.32 -8.32) scale(1.13)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#dbff71" stroke-width="7">
+      <path d="M42 49v17c0 10 8 18 18 18h3l-4 15 20-16c5-3 7-9 7-17V49"/>
+      <circle cx="42" cy="40" r="9"/>
+      <circle cx="86" cy="40" r="9"/>
+    </g>
+    <path d="M55 64h11m7 0h1" stroke="#bdacff" stroke-width="5"/>
+  </g>
+</svg>

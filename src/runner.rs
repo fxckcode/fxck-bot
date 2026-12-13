@@ -88,12 +88,17 @@ impl Runner {
         });
 
         let permits = Arc::new(Semaphore::new(self.concurrency));
+        // Keep a bounded lookahead so waiting for a PR doesn't consume a worker slot.
+        let lease_capacity = (self.concurrency * 2) as u32;
+        let lease_slots = Arc::new(Semaphore::new(lease_capacity as usize));
         let mut pr_locks: HashMap<_, Weak<Mutex<()>>> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
-            // Take a slot first so we never hold a lease we cannot work on yet.
-            let Ok(permit) = permits.clone().acquire_owned().await else {
+            let Ok(lease_slot) = lease_slots.clone().acquire_owned().await else {
                 break;
             };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             let lease = match self.queue.reserve(self.poll).await {
                 Ok(Some(lease)) => lease,
                 Ok(None) => continue,
@@ -118,18 +123,22 @@ impl Runner {
                 handler: self.handler.clone(),
                 backoff: self.backoff,
             };
+            let permits = permits.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _lease_slot = lease_slot;
                 let _pr_guard = match pr_lock {
                     Some(lock) => Some(lock.lock_owned().await),
                     None => None,
+                };
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
                 };
                 ctx.process(lease).await;
             });
         }
 
         tracing::info!("draining in-flight jobs");
-        let _ = permits.acquire_many(self.concurrency as u32).await;
+        let _ = lease_slots.acquire_many(lease_capacity).await;
     }
 }
 
@@ -393,6 +402,26 @@ mod tests {
         assert_eq!(rig.handler.finished.load(Ordering::SeqCst), 3);
         assert_eq!(rig.handler.max_running.load(Ordering::SeqCst), 3);
         rig.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_pr_burst_does_not_use_all_worker_slots() {
+        let rig = start(Scripted::new(&[], Duration::from_secs(5)), 4, 3);
+        for (id, number) in [("a1", 7), ("a2", 7), ("a3", 7), ("a4", 7), ("b", 8)] {
+            let mut delivery = job(id);
+            delivery.payload = serde_json::to_vec(&serde_json::json!({
+                "repository": {"full_name": "octo/repo"},
+                "pull_request": {"number": number}
+            }))
+            .unwrap();
+            rig.queue.enqueue(delivery).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(rig.handler.finished.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.handler.max_running.load(Ordering::SeqCst), 2);
+        let handler = rig.handler.clone();
+        rig.finish().await;
+        assert_eq!(handler.finished.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test(start_paused = true)]

@@ -23,8 +23,18 @@ const MAX_ATTEMPTS: u32 = 3;
 /// Key prefix for everything this bot stores in Redis.
 const REDIS_PREFIX: &str = "fxckbot";
 
-fn env(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("{name} is not set"))
+fn required_env(name: &str) -> Result<String> {
+    required_value(name, std::env::var(name))
+}
+
+fn required_value(name: &str, value: Result<String, std::env::VarError>) -> Result<String> {
+    let value = match value {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => anyhow::bail!("{name} is not set"),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be valid Unicode"),
+    };
+    anyhow::ensure!(!value.trim().is_empty(), "{name} must not be blank");
+    Ok(value)
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -37,21 +47,24 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let webhook_secret = env("GITHUB_WEBHOOK_SECRET")?;
+    let webhook_secret = required_env("GITHUB_WEBHOOK_SECRET")?;
+    let app_id = required_env("GITHUB_APP_ID")?;
+    let key_path = required_env("GITHUB_PRIVATE_KEY_PATH")?;
+    let bot_login = required_env("GITHUB_BOT_LOGIN")?;
+    let anthropic_key = required_env("ANTHROPIC_API_KEY")?;
     let port: u16 = env_or("PORT", "3000")
         .parse()
         .context("PORT must be a number")?;
     let github_api = env_or("GITHUB_API_URL", "https://api.github.com");
 
-    let key_path = env("GITHUB_PRIVATE_KEY_PATH")?;
     let pem = std::fs::read(&key_path).with_context(|| format!("reading {key_path}"))?;
-    let source = GithubAppSource::new(&env("GITHUB_APP_ID")?, &pem, &github_api)?;
+    let source = GithubAppSource::new(&app_id, &pem, &github_api)?;
 
     let worker = Arc::new(Worker {
         tokens: Arc::new(TokenCache::new(source)),
-        api: Arc::new(GithubRest::new(&github_api, &env("GITHUB_BOT_LOGIN")?)?),
+        api: Arc::new(GithubRest::new(&github_api, &bot_login)?),
         summarizer: Arc::new(AnthropicSummarizer::new(
-            &env("ANTHROPIC_API_KEY")?,
+            &anthropic_key,
             &env_or("ANTHROPIC_MODEL", "claude-haiku-5-5"),
             &env_or("ANTHROPIC_API_URL", "https://api.anthropic.com"),
         )?),
@@ -135,5 +148,40 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_required_value_is_rejected() {
+        let err = required_value("REQUIRED", Err(std::env::VarError::NotPresent)).unwrap_err();
+        assert_eq!(err.to_string(), "REQUIRED is not set");
+    }
+
+    #[test]
+    fn blank_required_values_are_rejected_without_echoing_them() {
+        for value in ["", "  ", "\t\n", "\u{2003}"] {
+            let err = required_value("REQUIRED", Ok(value.into())).unwrap_err();
+            assert_eq!(err.to_string(), "REQUIRED must not be blank");
+        }
+    }
+
+    #[test]
+    fn valid_required_value_is_preserved() {
+        let value = "  value\t";
+        assert_eq!(required_value("REQUIRED", Ok(value.into())).unwrap(), value);
+    }
+
+    #[test]
+    fn invalid_unicode_is_rejected_without_echoing_the_value() {
+        let err = required_value(
+            "REQUIRED",
+            Err(std::env::VarError::NotUnicode("private value".into())),
+        )
+        .unwrap_err();
+        assert_eq!(format!("{err:?}"), "REQUIRED must be valid Unicode");
     }
 }

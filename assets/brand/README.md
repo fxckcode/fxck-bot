@@ -9,4 +9,6 @@ The mark combines two pull request nodes with a speech bubble, a nod to the bot'
 | [Light wordmark](wordmark-light.svg) · [Dark wordmark](wordmark-dark.svg) | Transparent horizontal lockups for light and dark backgrounds, respectively. |
 | [Banner SVG](banner.svg) · [Banner PNG](banner.png) | Repository README and other wide placements. |
 
-The dark palette uses Night (`#141024`), Lime (`#DBFF71`), and Lavender (`#BDACFF`). On light backgrounds, use Ink (`#171128`) and Violet (`#5738D2`).
+Use Night (`#141024`) and Violet (`#5738D2`) as the two core colors. Lime (`#DBFF71`) draws the eye to the bot mark; Lavender (`#BDACFF`) is a lighter violet tone for small details on Night. Use Ink (`#171128`) or Chalk (`#FAF8FF`) for lettering.
+
+The wordmark's rounded strokes echo the mark's node rings. The wide banner leaves room around the name and uses a diagonal cut that echoes the speech bubble's tail. Keep explanatory copy in the README rather than in the artwork so it remains readable on phones.

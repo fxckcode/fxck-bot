@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/banner.svg" width="1280" height="400" alt="">
+  <img src="assets/brand/banner.svg" width="1280" height="344" alt="fxck-bot banner">
 </p>
 
 # fxck-bot

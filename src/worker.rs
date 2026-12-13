@@ -152,10 +152,16 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::memory::{InMemoryDeliveryStore, InMemoryQueue};
+    use crate::ports::JobQueue;
+    use crate::runner::{Runner, default_backoff};
 
     #[derive(Default)]
     struct FakeApi {
         existing_comment: Option<u64>,
+        persist_comments: bool,
         calls: Mutex<Vec<String>>,
         bodies: Mutex<Vec<String>>,
     }
@@ -175,7 +181,14 @@ mod tests {
         ) -> Result<Option<u64>, PortError> {
             assert_eq!(m, MARKER);
             self.calls.lock().unwrap().push("find".into());
-            Ok(self.existing_comment)
+            let existing = if self.persist_comments {
+                let existing = (!self.bodies.lock().unwrap().is_empty()).then_some(555);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                existing
+            } else {
+                self.existing_comment
+            };
+            Ok(existing)
         }
         async fn create_comment(
             &self,
@@ -308,6 +321,35 @@ mod tests {
         let calls = api.calls.lock().unwrap().clone();
         assert!(calls.contains(&"update:555".to_string()));
         assert!(!calls.contains(&"create".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn distinct_deliveries_for_one_pr_create_only_one_comment() {
+        let api = Arc::new(FakeApi {
+            persist_comments: true,
+            ..Default::default()
+        });
+        let (worker, _) = worker(api.clone(), &[]);
+        let queue = Arc::new(InMemoryQueue::new(3));
+        queue.enqueue(job("opened", "User")).await.unwrap();
+        let mut update = job("synchronize", "User");
+        update.delivery_id = "another-delivery".into();
+        queue.enqueue(update).await.unwrap();
+
+        let runner = Runner {
+            queue,
+            store: Arc::new(InMemoryDeliveryStore::default()),
+            handler: Arc::new(worker),
+            concurrency: 2,
+            backoff: default_backoff,
+            poll: Duration::from_millis(100),
+        };
+        runner.run(tokio::time::sleep(Duration::from_secs(5))).await;
+
+        assert_eq!(
+            *api.calls.lock().unwrap(),
+            ["diff", "find", "create", "diff", "find", "update:555"]
+        );
     }
 
     #[tokio::test]

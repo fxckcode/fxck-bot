@@ -1,13 +1,15 @@
 //! Consumes the job queue: bounded concurrency, retry with backoff, dead-lettering
 //! and an orderly drain on shutdown.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::Semaphore;
+use serde::Deserialize;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::ports::{DeliveryStore, Job, JobQueue, Lease, RetryOutcome};
 use crate::worker::{Outcome, Worker, WorkerError};
@@ -43,6 +45,33 @@ pub struct Runner {
     pub poll: Duration,
 }
 
+#[derive(Deserialize)]
+struct PullRequestKey {
+    repository: RepositoryKey,
+    pull_request: PullRequestNumber,
+}
+
+#[derive(Deserialize)]
+struct RepositoryKey {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequestNumber {
+    number: u64,
+}
+
+fn pull_request_key(job: &Job) -> Option<(String, u64)> {
+    if job.event != "pull_request" {
+        return None;
+    }
+    let key: PullRequestKey = serde_json::from_slice(&job.payload).ok()?;
+    Some((
+        key.repository.full_name.to_ascii_lowercase(),
+        key.pull_request.number,
+    ))
+}
+
 impl Runner {
     /// Runs until `shutdown` completes, then waits for in-flight jobs to finish.
     ///
@@ -59,6 +88,7 @@ impl Runner {
         });
 
         let permits = Arc::new(Semaphore::new(self.concurrency));
+        let mut pr_locks: HashMap<_, Weak<Mutex<()>>> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
             // Take a slot first so we never hold a lease we cannot work on yet.
             let Ok(permit) = permits.clone().acquire_owned().await else {
@@ -73,6 +103,15 @@ impl Runner {
                     continue;
                 }
             };
+            let pr_lock = pull_request_key(&lease.job).map(|key| {
+                pr_locks.retain(|_, lock| lock.strong_count() != 0);
+                let entry = pr_locks.entry(key).or_default();
+                entry.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::new(Mutex::new(()));
+                    *entry = Arc::downgrade(&lock);
+                    lock
+                })
+            });
             let ctx = Ctx {
                 queue: self.queue.clone(),
                 store: self.store.clone(),
@@ -80,8 +119,12 @@ impl Runner {
                 backoff: self.backoff,
             };
             tokio::spawn(async move {
+                let _permit = permit;
+                let _pr_guard = match pr_lock {
+                    Some(lock) => Some(lock.lock_owned().await),
+                    None => None,
+                };
                 ctx.process(lease).await;
-                drop(permit);
             });
         }
 
@@ -327,6 +370,28 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert_eq!(rig.handler.calls.load(Ordering::SeqCst), 8);
         assert_eq!(rig.handler.max_running.load(Ordering::SeqCst), 2);
+        rig.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn distinct_pr_keys_can_run_concurrently() {
+        let rig = start(Scripted::new(&[], Duration::from_secs(5)), 3, 3);
+        for (id, repo, number) in [
+            ("a", "octo/repo", 7),
+            ("b", "octo/repo", 8),
+            ("c", "octo/other", 7),
+        ] {
+            let mut delivery = job(id);
+            delivery.payload = serde_json::to_vec(&serde_json::json!({
+                "repository": {"full_name": repo},
+                "pull_request": {"number": number}
+            }))
+            .unwrap();
+            rig.queue.enqueue(delivery).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(rig.handler.finished.load(Ordering::SeqCst), 3);
+        assert_eq!(rig.handler.max_running.load(Ordering::SeqCst), 3);
         rig.finish().await;
     }
 

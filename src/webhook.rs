@@ -11,7 +11,7 @@ use axum::{
 };
 
 use crate::{
-    ports::{DeliveryStore, Job, JobQueue},
+    ports::{DeliveryStore, Job},
     signature,
 };
 
@@ -22,7 +22,6 @@ const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 pub struct AppState {
     pub secret: Arc<[u8]>,
     pub store: Arc<dyn DeliveryStore>,
-    pub queue: Arc<dyn JobQueue>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -61,39 +60,29 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
         return StatusCode::ACCEPTED;
     }
 
-    // 3. Deduplicate redeliveries.
-    match state.store.first_seen(delivery_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::info!(delivery_id, "duplicate delivery ignored");
-            return StatusCode::ACCEPTED;
-        }
-        Err(err) => {
-            tracing::error!(%err, "delivery store failed");
-            return StatusCode::SERVICE_UNAVAILABLE;
-        }
-    }
-
-    // 4. Enqueue. GitHub does not retry failed deliveries automatically, so on
-    //    failure we roll back the dedupe mark and return 503 to make a manual
-    //    redelivery possible.
     let job = Job {
         delivery_id: delivery_id.to_owned(),
         event: event.to_owned(),
         payload: body.to_vec(),
     };
-    if let Err(err) = state.queue.enqueue(job).await {
-        tracing::error!(%err, delivery_id, "enqueue failed");
-        let _ = state.store.release(delivery_id).await;
-        return StatusCode::SERVICE_UNAVAILABLE;
+    match state.store.enqueue_once(job).await {
+        Ok(true) => StatusCode::ACCEPTED,
+        Ok(false) => {
+            tracing::info!(delivery_id, "duplicate delivery ignored");
+            StatusCode::ACCEPTED
+        }
+        Err(err) => {
+            tracing::error!(%err, delivery_id, "webhook intake failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
-    StatusCode::ACCEPTED
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{InMemoryDeliveryStore, InMemoryQueue};
+    use crate::{memory::InMemoryQueue, ports::PortError};
+    use async_trait::async_trait;
     use axum::{body::Body, http::Request};
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -121,8 +110,7 @@ mod tests {
         let queue = Arc::new(InMemoryQueue::new(3));
         let state = AppState {
             secret: Arc::from(SECRET),
-            store: Arc::new(InMemoryDeliveryStore::default()),
-            queue: queue.clone(),
+            store: queue.clone(),
         };
         (router(state), queue)
     }
@@ -195,6 +183,33 @@ mod tests {
         }
         assert!(rx.try_reserve().is_some());
         assert!(rx.try_reserve().is_none());
+    }
+
+    #[tokio::test]
+    async fn intake_failure_is_503_without_releasing_a_delivery_mark() {
+        struct Unavailable;
+
+        #[async_trait]
+        impl DeliveryStore for Unavailable {
+            async fn enqueue_once(&self, _: Job) -> Result<bool, PortError> {
+                Err(PortError("intake unavailable".into()))
+            }
+
+            async fn release(&self, _: &str) -> Result<(), PortError> {
+                panic!("the handler cannot tell whether intake committed")
+            }
+        }
+
+        let app = router(AppState {
+            secret: Arc::from(SECRET),
+            store: Arc::new(Unavailable),
+        });
+        let body = b"{}";
+        let res = app
+            .oneshot(request("pull_request", "d1", body, Some(sign(body))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

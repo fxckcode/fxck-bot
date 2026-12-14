@@ -29,6 +29,19 @@ const POLL: Duration = Duration::from_millis(200);
 /// Delivery ids are remembered for a week (GitHub only allows redelivery for 3 days).
 pub const DELIVERY_TTL_SECS: u64 = 7 * 24 * 3600;
 
+// Lua scripts don't roll back earlier writes on a command error.
+const ENQUEUE_ONCE: &str = r#"
+if not redis.call('SET', KEYS[1], 1, 'NX', 'EX', ARGV[1]) then
+  return 0
+end
+local pushed = redis.pcall('RPUSH', KEYS[2], ARGV[2])
+if type(pushed) == 'table' and pushed.err then
+  redis.call('DEL', KEYS[1])
+  return pushed
+end
+return 1
+"#;
+
 const PROMOTE_DUE: &str = r#"
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
@@ -120,6 +133,10 @@ impl RedisQueue {
 
     fn key(&self, name: &str) -> String {
         format!("{}:{name}", self.prefix)
+    }
+
+    fn delivery_key(&self, id: &str) -> String {
+        format!("{}:delivery:{id}", self.prefix)
     }
 
     /// Puts jobs left in flight by a crashed consumer back on the queue. Returns how many.
@@ -251,46 +268,24 @@ impl JobQueue for RedisQueue {
     }
 }
 
-pub struct RedisDeliveryStore {
-    conn: ConnectionManager,
-    prefix: String,
-    ttl_secs: u64,
-}
-
-impl RedisDeliveryStore {
-    pub fn new(conn: ConnectionManager, prefix: &str) -> Self {
-        Self {
-            conn,
-            prefix: prefix.to_owned(),
-            ttl_secs: DELIVERY_TTL_SECS,
-        }
-    }
-
-    fn key(&self, id: &str) -> String {
-        format!("{}:delivery:{id}", self.prefix)
-    }
-}
-
 #[async_trait]
-impl DeliveryStore for RedisDeliveryStore {
-    async fn first_seen(&self, id: &str) -> Result<bool, PortError> {
+impl DeliveryStore for RedisQueue {
+    async fn enqueue_once(&self, job: Job) -> Result<bool, PortError> {
+        let json = Envelope::from_job(&job, 1)?.to_json();
         let mut conn = self.conn.clone();
-        // SET ... NX is atomic: exactly one caller per id gets "OK".
-        let set: Option<String> = redis::cmd("SET")
-            .arg(self.key(id))
-            .arg(1)
-            .arg("NX")
-            .arg("EX")
-            .arg(self.ttl_secs)
-            .query_async(&mut conn)
+        Script::new(ENQUEUE_ONCE)
+            .key(self.delivery_key(&job.delivery_id))
+            .key(self.key("queue"))
+            .arg(DELIVERY_TTL_SECS)
+            .arg(json)
+            .invoke_async(&mut conn)
             .await
-            .map_err(err)?;
-        Ok(set.is_some())
+            .map_err(err)
     }
 
     async fn release(&self, id: &str) -> Result<(), PortError> {
         let mut conn = self.conn.clone();
-        let _: u64 = conn.del(self.key(id)).await.map_err(err)?;
+        let _: u64 = conn.del(self.delivery_key(id)).await.map_err(err)?;
         Ok(())
     }
 }
@@ -517,40 +512,62 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs REDIS_URL"]
-    async fn delivery_store_dedupes_releases_and_expires() {
-        let p = prefix("store");
-        let store = RedisDeliveryStore::new(conn().await, &p);
-        assert!(store.first_seen("x").await.unwrap());
+    async fn intake_dedupes_releases_and_sets_expiry() {
+        let (q, _) = queue("store", 3).await;
+        assert!(q.enqueue_once(job("x")).await.unwrap());
         assert!(
-            !store.first_seen("x").await.unwrap(),
+            !q.enqueue_once(job("x")).await.unwrap(),
             "second sighting is a duplicate"
         );
+        assert_eq!(len(&q, "queue").await, 1);
+        let lease = q.reserve(SHORT).await.unwrap().expect("job enqueued");
+        assert_eq!(lease.job, job("x"));
+        assert_eq!(lease.attempt, 1);
+        q.ack(&lease).await.unwrap();
         let mut c = conn().await;
         let ttl: i64 = redis::cmd("TTL")
-            .arg(store.key("x"))
+            .arg(q.delivery_key("x"))
             .query_async(&mut c)
             .await
             .unwrap();
         assert!(ttl > 0 && ttl <= DELIVERY_TTL_SECS as i64, "ttl was {ttl}");
-        store.release("x").await.unwrap();
+        q.release("x").await.unwrap();
         assert!(
-            store.first_seen("x").await.unwrap(),
+            q.enqueue_once(job("x")).await.unwrap(),
             "released id is accepted again"
         );
-        store.release("x").await.unwrap();
+        q.release("x").await.unwrap();
+        cleanup(&q).await;
     }
 
     #[tokio::test]
     #[ignore = "needs REDIS_URL"]
-    async fn concurrent_first_seen_lets_exactly_one_through() {
-        let p = prefix("race");
-        let store = std::sync::Arc::new(RedisDeliveryStore::new(conn().await, &p));
-        let results = futures::future::join_all((0..20).map(|_| {
-            let s = store.clone();
-            async move { s.first_seen("same").await.unwrap() }
-        }))
-        .await;
+    async fn concurrent_intake_enqueues_exactly_one_job() {
+        let (q, _) = queue("race", 3).await;
+        let results = futures::future::join_all((0..20).map(|_| q.enqueue_once(job("same")))).await;
+        let results: Vec<_> = results.into_iter().map(Result::unwrap).collect();
         assert_eq!(results.iter().filter(|r| **r).count(), 1);
-        store.release("same").await.unwrap();
+        assert_eq!(len(&q, "queue").await, 1);
+        q.release("same").await.unwrap();
+        cleanup(&q).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs REDIS_URL"]
+    async fn enqueue_failure_leaves_no_dedupe_mark_and_allows_redelivery() {
+        let (q, _) = queue("intake-error", 3).await;
+        let mut c = q.conn.clone();
+        let (): () = c.set(q.key("queue"), "not a list").await.unwrap();
+
+        let error = q.enqueue_once(job("x")).await.unwrap_err();
+        assert!(error.0.contains("WRONGTYPE"), "{error}");
+        let marked: bool = c.exists(q.delivery_key("x")).await.unwrap();
+        assert!(!marked);
+
+        let _: u64 = c.del(q.key("queue")).await.unwrap();
+        assert!(q.enqueue_once(job("x")).await.unwrap());
+        assert_eq!(len(&q, "queue").await, 1);
+        q.release("x").await.unwrap();
+        cleanup(&q).await;
     }
 }

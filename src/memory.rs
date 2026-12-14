@@ -10,27 +10,12 @@ use tokio::sync::mpsc;
 
 use crate::ports::{DeliveryStore, Job, JobQueue, Lease, PortError, RetryOutcome};
 
-#[derive(Default)]
-pub struct InMemoryDeliveryStore {
-    seen: Mutex<HashSet<String>>,
-}
-
-#[async_trait]
-impl DeliveryStore for InMemoryDeliveryStore {
-    async fn first_seen(&self, id: &str) -> Result<bool, PortError> {
-        Ok(self.seen.lock().unwrap().insert(id.to_owned()))
-    }
-    async fn release(&self, id: &str) -> Result<(), PortError> {
-        self.seen.lock().unwrap().remove(id);
-        Ok(())
-    }
-}
-
 pub struct InMemoryQueue {
     tx: mpsc::UnboundedSender<(Job, u32)>,
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Job, u32)>>,
     max_attempts: u32,
     dead: Mutex<Vec<Job>>,
+    seen: Mutex<HashSet<String>>,
 }
 
 impl InMemoryQueue {
@@ -41,6 +26,7 @@ impl InMemoryQueue {
             rx: tokio::sync::Mutex::new(rx),
             max_attempts,
             dead: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -58,14 +44,37 @@ impl InMemoryQueue {
             token: String::new(),
         })
     }
+
+    fn send(&self, job: Job) -> Result<(), PortError> {
+        self.tx
+            .send((job, 1))
+            .map_err(|_| PortError("queue closed".into()))
+    }
+}
+
+#[async_trait]
+impl DeliveryStore for InMemoryQueue {
+    async fn enqueue_once(&self, job: Job) -> Result<bool, PortError> {
+        let mut seen = self.seen.lock().unwrap();
+        if seen.contains(&job.delivery_id) {
+            return Ok(false);
+        }
+        let id = job.delivery_id.clone();
+        self.send(job)?;
+        seen.insert(id);
+        Ok(true)
+    }
+
+    async fn release(&self, id: &str) -> Result<(), PortError> {
+        self.seen.lock().unwrap().remove(id);
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl JobQueue for InMemoryQueue {
     async fn enqueue(&self, job: Job) -> Result<(), PortError> {
-        self.tx
-            .send((job, 1))
-            .map_err(|_| PortError("queue closed".into()))
+        self.send(job)
     }
 
     async fn reserve(&self, wait: Duration) -> Result<Option<Lease>, PortError> {

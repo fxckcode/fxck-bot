@@ -196,7 +196,7 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{InMemoryDeliveryStore, InMemoryQueue};
+    use crate::memory::InMemoryQueue;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -265,7 +265,6 @@ mod tests {
 
     struct Rig {
         queue: Arc<InMemoryQueue>,
-        store: Arc<InMemoryDeliveryStore>,
         handler: Arc<Scripted>,
         stop: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<()>,
@@ -273,10 +272,9 @@ mod tests {
 
     fn start(handler: Arc<Scripted>, concurrency: usize, max_attempts: u32) -> Rig {
         let queue = Arc::new(InMemoryQueue::new(max_attempts));
-        let store = Arc::new(InMemoryDeliveryStore::default());
         let runner = Runner {
             queue: queue.clone(),
-            store: store.clone(),
+            store: queue.clone(),
             handler: handler.clone(),
             concurrency,
             backoff: backoff10,
@@ -292,7 +290,6 @@ mod tests {
         });
         Rig {
             queue,
-            store,
             handler,
             stop,
             task,
@@ -346,15 +343,14 @@ mod tests {
             3,
         );
         assert!(
-            rig.store.first_seen("a").await.unwrap(),
-            "webhook marks it first"
+            rig.queue.enqueue_once(job("a")).await.unwrap(),
+            "webhook accepts the delivery"
         );
-        rig.queue.enqueue(job("a")).await.unwrap();
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert_eq!(rig.handler.calls.load(Ordering::SeqCst), 3);
         assert_eq!(rig.queue.dead_letters().len(), 1);
         assert!(
-            rig.store.first_seen("a").await.unwrap(),
+            rig.queue.enqueue_once(job("a")).await.unwrap(),
             "mark released so a manual GitHub redelivery is accepted again"
         );
         rig.finish().await;

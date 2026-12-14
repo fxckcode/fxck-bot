@@ -20,9 +20,9 @@ pub struct PortError(pub String);
 /// Remembers which `X-GitHub-Delivery` ids were already accepted.
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
-    /// Atomically records `id`. Returns `true` if it was not seen before.
-    async fn first_seen(&self, id: &str) -> Result<bool, PortError>;
-    /// Forgets `id` (used to roll back when enqueueing fails, so a redelivery can succeed).
+    /// Atomically records the delivery and queues its job. Returns `false` for duplicates.
+    async fn enqueue_once(&self, job: Job) -> Result<bool, PortError>;
+    /// Forgets `id` so a dead-lettered delivery can be accepted again.
     async fn release(&self, id: &str) -> Result<(), PortError>;
 }
 

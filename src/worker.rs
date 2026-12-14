@@ -154,7 +154,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use crate::memory::{InMemoryDeliveryStore, InMemoryQueue};
+    use crate::memory::InMemoryQueue;
     use crate::ports::JobQueue;
     use crate::runner::{Runner, default_backoff};
 
@@ -337,8 +337,8 @@ mod tests {
         queue.enqueue(update).await.unwrap();
 
         let runner = Runner {
-            queue,
-            store: Arc::new(InMemoryDeliveryStore::default()),
+            queue: queue.clone(),
+            store: queue,
             handler: Arc::new(worker),
             concurrency: 2,
             backoff: default_backoff,

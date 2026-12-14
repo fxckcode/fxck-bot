@@ -183,7 +183,7 @@ impl Client {
                 if let Some(callback_id) = message.get("id") {
                     let reply = if callback == "session/request_permission" {
                         json!({"jsonrpc": "2.0", "id": callback_id, "result": {
-                            "outcome": {"outcome": "cancelled"}
+                            "outcome": deny_permission(params)
                         }})
                     } else {
                         json!({"jsonrpc": "2.0", "id": callback_id, "error": {
@@ -219,6 +219,23 @@ impl Client {
             .write_all(&data)
             .await
             .map_err(|_| PortError("could not write to ACP agent".into()))
+    }
+}
+
+fn deny_permission(params: &Value) -> Value {
+    let reject_once = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|option| {
+            (option["kind"] == "reject_once")
+                .then(|| option["optionId"].as_str())
+                .flatten()
+                .filter(|id| !id.trim().is_empty())
+        });
+    match reject_once {
+        Some(id) => json!({"outcome": "selected", "optionId": id}),
+        None => json!({"outcome": "cancelled"}),
     }
 }
 

@@ -68,7 +68,32 @@ if sys.argv[1] in ("provider quota", "provider rate", "provider auth", "provider
     sys.exit(0)
 
 assert sys.argv[1] == "review"
-send(id="agent-1", method="session/request_permission", params={"sessionId": "review-session"})
+allow_options = [
+    {"kind": "allow_once", "optionId": "allow"},
+    {"kind": "allow_always", "optionId": "always"},
+]
+send(
+    id="agent-reject",
+    method="session/request_permission",
+    params={
+        "sessionId": "review-session",
+        "options": allow_options + [
+            {"kind": "reject_once", "optionId": ""},
+            {"kind": "reject_always", "optionId": "persistent"},
+            {"kind": "reject_once", "optionId": "deny"},
+        ],
+    },
+)
+assert recv() == {
+    "jsonrpc": "2.0",
+    "id": "agent-reject",
+    "result": {"outcome": {"outcome": "selected", "optionId": "deny"}},
+}
+send(
+    id="agent-1",
+    method="session/request_permission",
+    params={"sessionId": "review-session", "options": allow_options},
+)
 assert recv() == {
     "jsonrpc": "2.0",
     "id": "agent-1",

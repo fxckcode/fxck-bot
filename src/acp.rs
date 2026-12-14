@@ -13,6 +13,7 @@ use crate::ports::{PortError, PrInput, Summarizer, Summary};
 use crate::prompt::{build_user_prompt, parse_summary, system_prompt};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
@@ -25,11 +26,12 @@ impl AcpSummarizer {
     pub fn new(command: String, args: Vec<String>) -> Self {
         Self { command, args }
     }
-}
 
-#[async_trait]
-impl Summarizer for AcpSummarizer {
-    async fn summarize(&self, input: &PrInput) -> Result<Summary, PortError> {
+    async fn summarize_with_timeout(
+        &self,
+        input: &PrInput,
+        review_timeout: Duration,
+    ) -> Result<Summary, PortError> {
         let workspace =
             tempfile::tempdir().map_err(|_| PortError("could not create ACP workspace".into()))?;
         let cwd = workspace
@@ -70,19 +72,43 @@ impl Summarizer for AcpSummarizer {
         let mut client = Client {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            pending_prompt: None,
+            frame: Vec::new(),
         };
-        let review = timeout(REVIEW_TIMEOUT, client.review(&cwd, input)).await;
+        let review = timeout(review_timeout, client.review(&cwd, input)).await;
+        let force_kill = if review.is_err()
+            && let Some(session_id) = client.pending_prompt.take()
+        {
+            !matches!(
+                timeout(CANCEL_GRACE, client.cancel_prompt(&session_id)).await,
+                Ok(Ok(()))
+            )
+        } else {
+            false
+        };
         drop(client);
-        if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+        if force_kill || timeout(Duration::from_secs(1), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
         review.map_err(|_| PortError("ACP review timed out".into()))?
     }
 }
 
+#[async_trait]
+impl Summarizer for AcpSummarizer {
+    async fn summarize(&self, input: &PrInput) -> Result<Summary, PortError> {
+        self.summarize_with_timeout(input, REVIEW_TIMEOUT).await
+    }
+}
+
+const PROMPT_ID: u64 = 3;
+const PROMPT_METHOD: &str = "session/prompt";
+
 struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    pending_prompt: Option<String>,
+    frame: Vec<u8>,
 }
 
 impl Client {
@@ -126,25 +152,39 @@ impl Client {
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(|| PortError("ACP agent did not provide a session ID".into()))?;
-        let result = self
-            .request(
-                3,
-                "session/prompt",
-                json!({
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": PROMPT_ID,
+            "method": PROMPT_METHOD,
+            "params": {
                     "sessionId": session_id,
                     "prompt": [{
                         "type": "text",
                         "text": format!("{}\nDo not use tools. Use only the PR data below.\n\n{}", system_prompt(), build_user_prompt(input))
                     }]
-                }),
-                Some(session_id),
-                &mut text,
-            )
+            }
+        }))
+        .await?;
+        self.pending_prompt = Some(session_id.to_owned());
+        let result = self
+            .read_response(PROMPT_ID, PROMPT_METHOD, Some(session_id), &mut text)
             .await?;
         if result["stopReason"] != "end_turn" {
             return Err(PortError("ACP agent did not complete its turn".into()));
         }
         parse_summary(&text)
+    }
+
+    async fn cancel_prompt(&mut self, session_id: &str) -> Result<(), PortError> {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id}
+        }))
+        .await?;
+        self.read_response(PROMPT_ID, PROMPT_METHOD, None, &mut String::new())
+            .await?;
+        Ok(())
     }
 
     async fn request(
@@ -157,22 +197,31 @@ impl Client {
     ) -> Result<Value, PortError> {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await?;
-        let mut frame = Vec::new();
+        self.read_response(id, method, session, text).await
+    }
+
+    async fn read_response(
+        &mut self,
+        id: u64,
+        method: &str,
+        session: Option<&str>,
+        text: &mut String,
+    ) -> Result<Value, PortError> {
         loop {
-            frame.clear();
-            (&mut self.output)
-                .take((MAX_FRAME_BYTES + 1) as u64)
-                .read_until(b'\n', &mut frame)
+            let read = (&mut self.output)
+                .take((MAX_FRAME_BYTES + 1 - self.frame.len()) as u64)
+                .read_until(b'\n', &mut self.frame)
                 .await
                 .map_err(|_| PortError("could not read from ACP agent".into()))?;
-            if frame.is_empty() {
+            if read == 0 {
                 return Err(PortError(format!("ACP agent disconnected during {method}")));
             }
-            if frame.len() > MAX_FRAME_BYTES {
+            if self.frame.len() > MAX_FRAME_BYTES {
                 return Err(PortError("ACP agent message exceeded size limit".into()));
             }
-            let message: Value = serde_json::from_slice(&frame)
+            let message: Value = serde_json::from_slice(&self.frame)
                 .map_err(|_| PortError("ACP agent sent invalid JSON".into()))?;
+            self.frame.clear();
             if message["jsonrpc"] != "2.0" {
                 return Err(PortError(
                     "ACP agent sent an invalid JSON-RPC message".into(),
@@ -258,4 +307,42 @@ fn rpc_error(method: &str, error: &Value) -> PortError {
         _ => return PortError(format!("ACP {method} failed")),
     };
     PortError(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acp_prompt_timeout_cancels_then_kills_an_unresponsive_agent() {
+        for (scenario, expected) in [
+            ("cancel prompt", "clean exit"),
+            ("ignore cancel", "cancel received"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("status");
+            let agent = AcpSummarizer::new(
+                "python3".into(),
+                vec![
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
+                    scenario.into(),
+                    marker.to_str().unwrap().into(),
+                ],
+            );
+            let input = PrInput {
+                title: "Add hello".into(),
+                body: String::new(),
+                diff: "+hello\n".into(),
+            };
+            let err = timeout(
+                Duration::from_secs(5),
+                agent.summarize_with_timeout(&input, Duration::from_secs(1)),
+            )
+            .await
+            .expect("agent must not outlive the cancellation grace")
+            .unwrap_err();
+            assert_eq!(err.to_string(), "ACP review timed out");
+            assert_eq!(std::fs::read_to_string(marker).unwrap(), expected);
+        }
+    }
 }

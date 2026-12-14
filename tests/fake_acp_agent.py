@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -65,6 +66,26 @@ if sys.argv[1] in ("provider quota", "provider rate", "provider auth", "provider
     }[sys.argv[1]]
     data["detail"] = "private provider data"
     send(id=request_id, error={"code": -32603, "message": "private detail", "data": data})
+    sys.exit(0)
+
+if sys.argv[1] in ("cancel prompt", "ignore cancel"):
+    update = '{"jsonrpc":"2.0","method":"session/update","params":{}}'
+    if sys.argv[1] == "cancel prompt":
+        print(update[:20], end="", flush=True)
+    assert recv() == {
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": "review-session"},
+    }
+    marker = Path(sys.argv[2])
+    marker.write_text("cancel received")
+    if sys.argv[1] == "ignore cancel":
+        time.sleep(30)
+    else:
+        print(update[20:], flush=True)
+        send(id=request_id, result={"stopReason": "cancelled"})
+        assert sys.stdin.readline() == ""
+        marker.write_text("clean exit")
     sys.exit(0)
 
 assert sys.argv[1] == "review"

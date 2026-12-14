@@ -73,6 +73,7 @@ impl AcpSummarizer {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             pending_prompt: None,
+            cancelling: false,
             frame: Vec::new(),
         };
         let review = timeout(review_timeout, client.review(&cwd, input)).await;
@@ -108,6 +109,7 @@ struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     pending_prompt: Option<String>,
+    cancelling: bool,
     frame: Vec<u8>,
 }
 
@@ -182,6 +184,7 @@ impl Client {
             "params": {"sessionId": session_id}
         }))
         .await?;
+        self.cancelling = true;
         self.read_response(PROMPT_ID, PROMPT_METHOD, None, &mut String::new())
             .await?;
         Ok(())
@@ -231,8 +234,13 @@ impl Client {
                 let params = &message["params"];
                 if let Some(callback_id) = message.get("id") {
                     let reply = if callback == "session/request_permission" {
+                        let outcome = if self.cancelling {
+                            json!({"outcome": "cancelled"})
+                        } else {
+                            deny_permission(params)
+                        };
                         json!({"jsonrpc": "2.0", "id": callback_id, "result": {
-                            "outcome": deny_permission(params)
+                            "outcome": outcome
                         }})
                     } else {
                         json!({"jsonrpc": "2.0", "id": callback_id, "error": {

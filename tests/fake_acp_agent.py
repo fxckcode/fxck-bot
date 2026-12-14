@@ -83,6 +83,19 @@ if sys.argv[1] in ("cancel prompt", "ignore cancel"):
         time.sleep(30)
     else:
         print(update[20:], flush=True)
+        send(
+            id="agent-cancelling",
+            method="session/request_permission",
+            params={
+                "sessionId": "review-session",
+                "options": [{"kind": "reject_once", "optionId": "deny"}],
+            },
+        )
+        assert recv() == {
+            "jsonrpc": "2.0",
+            "id": "agent-cancelling",
+            "result": {"outcome": {"outcome": "cancelled"}},
+        }
         send(id=request_id, result={"stopReason": "cancelled"})
         assert sys.stdin.readline() == ""
         marker.write_text("clean exit")

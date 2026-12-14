@@ -79,7 +79,7 @@ Use a dedicated, isolated agent runtime: allow access only to its own credential
 
 The bot starts a fresh ACP session in an empty directory for every review attempt, supplies no MCP servers, and does not offer filesystem or terminal methods. It denies permission requests with `reject_once` when available, otherwise cancels the request. It asks the Claude adapter to disable tools and sets Codex to read-only with shell and web search disabled. The child gets a limited environment (including `PATH`, `HOME`, and supported CLI home and executable overrides), not the bot's API keys or webhook secret. These precautions do not sandbox an arbitrary adapter or its native tools; only run a trusted adapter in an isolated runtime.
 
-ACP attempts time out after three minutes. If a prompt is in flight, the bot sends `session/cancel` and forcibly stops the agent if the prompt does not finish within 500 ms. The bot reports fixed messages for known errors (including authentication, rate limits, and quota) without logging raw provider error details. ACP uses the same job retry handling as the API.
+ACP attempts time out after three minutes. If a prompt is in flight, the bot sends `session/cancel`, answers remaining permission requests with `cancelled`, and forcibly stops the agent if the prompt does not finish within 500 ms. The bot reports fixed messages for known errors (including authentication, rate limits, and quota) without logging raw provider error details. ACP uses the same job retry handling as the API.
 
 ## Start the services and connect the webhook
 

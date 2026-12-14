@@ -207,12 +207,7 @@ impl Client {
                 if let Some(result) = message.get("result") {
                     return Ok(result.clone());
                 }
-                if message["error"]["code"].as_i64() == Some(-32000) {
-                    return Err(PortError(
-                        "ACP authentication required; sign in as the agent's runtime user".into(),
-                    ));
-                }
-                return Err(PortError(format!("ACP {method} failed")));
+                return Err(rpc_error(method, &message["error"]));
             }
         }
     }
@@ -225,4 +220,25 @@ impl Client {
             .await
             .map_err(|_| PortError("could not write to ACP agent".into()))
     }
+}
+
+fn rpc_error(method: &str, error: &Value) -> PortError {
+    let status = error["data"]["status"].as_u64();
+    let message = match (
+        error["code"].as_i64(),
+        status,
+        error["data"]["errorName"].as_str(),
+    ) {
+        (Some(-32000), _, _) | (_, Some(401), _) => {
+            "ACP authentication required; sign in as the agent's runtime user"
+        }
+        (_, Some(402), _) | (_, _, Some("provider.free-limit")) => {
+            "ACP provider quota exhausted; check the provider account or select another model"
+        }
+        (_, Some(403), _) => "ACP provider access denied; check the account's model access",
+        (_, Some(429), _) => "ACP provider rate limited the request; retry later",
+        (_, Some(500..=599), _) => "ACP provider unavailable; retry later",
+        _ => return PortError(format!("ACP {method} failed")),
+    };
+    PortError(message.into())
 }

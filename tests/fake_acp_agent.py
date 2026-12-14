@@ -46,7 +46,6 @@ if sys.argv[1] == "auth required":
     send(id=request_id, error={"code": -32000, "message": "private detail"})
     sys.exit(0)
 
-assert sys.argv[1] == "review"
 send(id=request_id, result={"sessionId": "review-session"})
 request_id, params = request("session/prompt")
 assert params["sessionId"] == "review-session"
@@ -57,6 +56,18 @@ assert "Do not use tools" in prompt
 assert "<title>Add hello</title>" in prompt
 assert "+hello\n" in prompt
 
+if sys.argv[1] in ("provider quota", "provider rate", "provider auth", "provider unknown"):
+    data = {
+        "provider quota": {"errorName": "provider.free-limit", "status": 429},
+        "provider rate": {"status": 429},
+        "provider auth": {"status": 401},
+        "provider unknown": {"status": 418},
+    }[sys.argv[1]]
+    data["detail"] = "private provider data"
+    send(id=request_id, error={"code": -32603, "message": "private detail", "data": data})
+    sys.exit(0)
+
+assert sys.argv[1] == "review"
 send(id="agent-1", method="session/request_permission", params={"sessionId": "review-session"})
 assert recv() == {
     "jsonrpc": "2.0",

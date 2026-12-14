@@ -316,6 +316,31 @@ mod tests {
         assert_eq!(*api.calls.lock().unwrap(), ["diff"]);
     }
 
+    #[tokio::test]
+    async fn acp_provider_errors_use_fixed_messages_and_do_not_post() {
+        for (scenario, expected) in [
+            (
+                "provider quota",
+                "ACP provider quota exhausted; check the provider account or select another model",
+            ),
+            (
+                "provider rate",
+                "ACP provider rate limited the request; retry later",
+            ),
+            (
+                "provider auth",
+                "ACP authentication required; sign in as the agent's runtime user",
+            ),
+            ("provider unknown", "ACP session/prompt failed"),
+        ] {
+            let api = Arc::new(FakeApi::default());
+            let w = worker_with_acp_fixture(api.clone(), scenario);
+            let err = w.handle(&job("opened", "User")).await.unwrap_err();
+            assert_eq!(err.to_string(), expected, "{scenario}");
+            assert_eq!(*api.calls.lock().unwrap(), ["diff"]);
+        }
+    }
+
     fn worker_with_acp_fixture(api: Arc<FakeApi>, scenario: &str) -> Worker {
         Worker {
             tokens: Arc::new(FakeTokens),

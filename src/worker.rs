@@ -154,6 +154,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use crate::acp::AcpSummarizer;
     use crate::memory::InMemoryQueue;
     use crate::ports::JobQueue;
     use crate::runner::{Runner, default_backoff};
@@ -278,6 +279,54 @@ mod tests {
             delivery_id: "d".into(),
             event: "pull_request".into(),
             payload: payload.to_string().into_bytes(),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_review_posts_streamed_summary_and_filters_labels() {
+        let api = Arc::new(FakeApi::default());
+        let w = worker_with_acp_fixture(api.clone(), "review");
+        let out = w.handle(&job("opened", "User")).await.unwrap();
+        assert_eq!(
+            out,
+            Outcome::Posted {
+                created: true,
+                labels: vec!["feature".into()]
+            }
+        );
+        assert_eq!(
+            *api.bodies.lock().unwrap(),
+            vec![format!("{MARKER}\n## Summary\n\nAdds hello via ACP.\n")]
+        );
+        assert_eq!(
+            *api.calls.lock().unwrap(),
+            ["diff", "find", "create", "labels:feature"]
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_auth_required_does_not_post_or_echo_agent_details() {
+        let api = Arc::new(FakeApi::default());
+        let w = worker_with_acp_fixture(api.clone(), "auth required");
+        let err = w.handle(&job("opened", "User")).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ACP authentication required; sign in as the agent's runtime user"
+        );
+        assert_eq!(*api.calls.lock().unwrap(), ["diff"]);
+    }
+
+    fn worker_with_acp_fixture(api: Arc<FakeApi>, scenario: &str) -> Worker {
+        Worker {
+            tokens: Arc::new(FakeTokens),
+            api,
+            summarizer: Arc::new(AcpSummarizer::new(
+                "python3".into(),
+                vec![
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
+                    scenario.into(),
+                ],
+            )),
         }
     }
 

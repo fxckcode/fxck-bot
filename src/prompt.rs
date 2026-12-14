@@ -1,9 +1,9 @@
 //! Prompt construction and response parsing for the PR summarizer.
 //!
 //! PR title, body and diff are attacker-controlled. They only ever appear in
-//! the user message, fenced in `<pr_data>`, and the model has no tools, so the
-//! worst a successful injection can do is skew the text of one comment (labels
-//! are filtered by an allow-list in the worker).
+//! the user message, fenced in `<pr_data>`. The worker filters labels through
+//! an allow-list. ACP agents also need runtime isolation; the prompt is not
+//! a security boundary.
 
 use crate::ports::{PortError, PrInput, Summary};
 use crate::worker::ALLOWED_LABELS;

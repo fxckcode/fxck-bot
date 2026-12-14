@@ -54,18 +54,28 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `ANTHROPIC_API_KEY` | In API mode | API key used for summaries |
 | `ANTHROPIC_MODEL` | No (API only) | Model name; defaults to `claude-haiku-5-5` |
 | `ANTHROPIC_API_URL` | No (API only) | Anthropic API base URL; defaults to `https://api.anthropic.com` |
-| `ACP_COMMAND` | In ACP mode | ACP v1 stdio executable or wrapper name on `PATH`, or an absolute path |
-| `ACP_ARGS` | No (ACP only) | JSON array of argument strings; defaults to `[]`. No shell expansion. |
+| `ACP_AGENT` | No (ACP only) | Preset: `claude`, `codex`, `opencode`, or `agy` |
+| `ACP_COMMAND` | In ACP mode without a preset | ACP v1 stdio executable or wrapper on `PATH`, or an absolute path. Overrides the preset executable. |
+| `ACP_ARGS` | No (ACP only) | JSON array of strings replacing the preset arguments. Defaults to `[]` without a preset. No shell expansion. |
 | `GITHUB_API_URL` | No | GitHub API base URL; defaults to `https://api.github.com` |
 | `PORT` | No | Bot listener port, or host loopback port with Compose; defaults to `3000` |
 | `REDIS_URL` | No | Compose sets `redis://redis:6379`. For a local process, use e.g. `redis://127.0.0.1:6390`. Unset, the bot uses an in-memory queue and dedupe store that are lost on restart. |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
 
-### Use a Claude Code or Codex subscription over ACP
+### Use a local agent over ACP
 
-1. Install the [Claude ACP adapter](https://github.com/agentclientprotocol/claude-agent-acp) or [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) in the bot's runtime. The regular `claude` or `codex` CLI alone is not an ACP stdio server.
-2. Sign in to the corresponding CLI with the subscription account under the agent's runtime user and home directory before starting the bot (for example, `claude auth login` or `codex login`). Set `REVIEW_BACKEND=acp` and `ACP_COMMAND=claude-agent-acp` or `ACP_COMMAND=codex-acp`. Set `ACP_ARGS` if the executable or wrapper needs arguments. `ANTHROPIC_API_KEY` is not needed, and there is no fallback to the API.
-3. Use a dedicated, isolated agent runtime: allow the agent access only to its subscription credentials, its own config and scratch files, and the model provider. Do not give it access to the bot's GitHub App private key, the Redis service, or other host credentials or checkouts. Use `ACP_COMMAND` to point to an isolation wrapper if necessary. The stock Docker image does **not** include either adapter or the host CLI's login. Run the bot as a service on the host with an isolated ACP wrapper, or use a custom container deployment with the adapter and its own login available to the agent.
+Set `REVIEW_BACKEND=acp` and choose one of these `ACP_AGENT` presets. Install the executable in the agent runtime and sign in there as its runtime user before starting the bot.
+
+| `ACP_AGENT` | Default command | Sign in ahead of time |
+| --- | --- | --- |
+| `claude` | [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) | `claude auth login` |
+| `codex` | [`codex-acp`](https://github.com/agentclientprotocol/codex-acp) | `codex login` |
+| `opencode` | [`opencode acp`](https://opencode.ai/docs/cli/acp/) | `opencode auth login`; configure your provider and model in OpenCode |
+| `agy` | [`agy acp --process-per-session`](https://antigravity.google/docs/cli/acp/) | Start `agy` interactively or use `agy acp --login` for a personal Google Account |
+
+Claude and Codex require their separate ACP adapters; their regular CLIs alone do not serve ACP. `ANTHROPIC_API_KEY` is not needed in ACP mode, and the bot does not fall back to the API.
+
+Use a dedicated, isolated agent runtime: allow access only to its own credentials, config, scratch files, and model provider. Do not give it access to the bot's GitHub App private key, Redis, or other host credentials or checkouts. Disable native tools or configure the agent to ask or deny rather than auto-approve tool actions. Use `ACP_COMMAND` to point to an isolation wrapper if necessary; the preset arguments are still passed unless you replace them with `ACP_ARGS`. The stock Docker image does **not** include the agents or host CLI logins. Run the bot as a service on the host with an isolated ACP wrapper, or use a custom container deployment with the agent and its own login available.
 
 The bot starts a fresh ACP session in an empty directory for every review attempt, supplies no MCP servers, rejects permission requests, and does not offer filesystem or terminal methods. It asks the Claude adapter to disable tools and sets Codex to read-only with shell and web search disabled. The child gets a limited environment (including `PATH`, `HOME`, and supported CLI home and executable overrides), not the bot's API keys or webhook secret. These precautions do not sandbox an arbitrary adapter or its native tools; only run a trusted adapter in an isolated runtime. ACP attempts time out after three minutes and use the same job retry handling as the API.
 

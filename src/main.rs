@@ -50,6 +50,31 @@ fn optional_value(name: &str, value: Result<String, std::env::VarError>) -> Resu
     }
 }
 
+fn acp_launch(
+    env: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(String, Vec<String>)> {
+    let preset = match optional_value("ACP_AGENT", env("ACP_AGENT"))?.as_deref() {
+        None => None,
+        Some("claude") => Some(("claude-agent-acp", &[][..])),
+        Some("codex") => Some(("codex-acp", &[][..])),
+        Some("opencode") => Some(("opencode", &["acp"][..])),
+        Some("agy") => Some(("agy", &["acp", "--process-per-session"][..])),
+        Some(_) => anyhow::bail!("ACP_AGENT must be claude, codex, opencode, or agy"),
+    };
+    let command = match (env("ACP_COMMAND"), preset) {
+        (Err(std::env::VarError::NotPresent), Some((command, _))) => command.into(),
+        (value, _) => required_value("ACP_COMMAND", value)?,
+    };
+    let args = match optional_value("ACP_ARGS", env("ACP_ARGS"))? {
+        Some(args) => serde_json::from_str::<Vec<String>>(&args)
+            .map_err(|_| anyhow::anyhow!("ACP_ARGS must be a JSON array of strings"))?,
+        None => preset
+            .map(|(_, args)| args.iter().map(|arg| (*arg).into()).collect())
+            .unwrap_or_default(),
+    };
+    Ok((command, args))
+}
+
 fn review_summarizer(
     env: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Arc<dyn Summarizer>> {
@@ -60,12 +85,7 @@ fn review_summarizer(
             &env("ANTHROPIC_API_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
         )?)),
         Some("acp") => {
-            let command = required_value("ACP_COMMAND", env("ACP_COMMAND"))?;
-            let args = match optional_value("ACP_ARGS", env("ACP_ARGS"))? {
-                Some(args) => serde_json::from_str::<Vec<String>>(&args)
-                    .map_err(|_| anyhow::anyhow!("ACP_ARGS must be a JSON array of strings"))?,
-                None => Vec::new(),
-            };
+            let (command, args) = acp_launch(&env)?;
             Ok(Arc::new(AcpSummarizer::new(command, args)))
         }
         Some(_) => anyhow::bail!("REVIEW_BACKEND must be api or acp"),
@@ -210,6 +230,47 @@ mod tests {
         entries[2].1 = r#"["private value", 12]"#;
         let err = review_summarizer(test_env(&entries)).err().unwrap();
         assert_eq!(err.to_string(), "ACP_ARGS must be a JSON array of strings");
+    }
+
+    #[test]
+    fn acp_agent_presets_select_stdio_commands() {
+        for (agent, expected_command, expected_args) in [
+            ("claude", "claude-agent-acp", &[][..]),
+            ("codex", "codex-acp", &[][..]),
+            ("opencode", "opencode", &["acp"][..]),
+            ("agy", "agy", &["acp", "--process-per-session"][..]),
+        ] {
+            let entries = [("REVIEW_BACKEND", "acp"), ("ACP_AGENT", agent)];
+            let (command, args) = acp_launch(&test_env(&entries)).unwrap();
+            assert_eq!(command, expected_command);
+            assert_eq!(args, expected_args);
+            assert!(review_summarizer(test_env(&entries)).is_ok());
+        }
+    }
+
+    #[test]
+    fn acp_command_and_args_override_preset_fields_independently() {
+        let command_entries = [
+            ("ACP_AGENT", "opencode"),
+            ("ACP_COMMAND", "/path to/wrapper"),
+        ];
+        let (command, args) = acp_launch(&test_env(&command_entries)).unwrap();
+        assert_eq!(command, "/path to/wrapper");
+        assert_eq!(args, ["acp"]);
+
+        let args_entries = [("ACP_AGENT", "agy"), ("ACP_ARGS", "[]")];
+        let (command, args) = acp_launch(&test_env(&args_entries)).unwrap();
+        assert_eq!(command, "agy");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn invalid_acp_agent_does_not_select_a_command() {
+        let err = acp_launch(&test_env(&[("ACP_AGENT", "private value")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ACP_AGENT must be claude, codex, opencode, or agy"
+        );
     }
 
     #[test]

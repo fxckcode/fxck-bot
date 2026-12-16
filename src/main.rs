@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use fxck_bot::{
+    acp::AcpSummarizer,
     anthropic::AnthropicSummarizer,
     github_api::GithubRest,
     github_auth::{GithubAppSource, TokenCache},
     memory::InMemoryQueue,
-    ports::{DeliveryStore, JobQueue},
+    ports::{DeliveryStore, JobQueue, Summarizer},
     redis_adapters::{self, RedisQueue},
     runner::{Runner, default_backoff},
     webhook::{self, AppState},
@@ -41,6 +42,56 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
+fn optional_value(name: &str, value: Result<String, std::env::VarError>) -> Result<Option<String>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be valid Unicode"),
+    }
+}
+
+fn acp_launch(
+    env: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(String, Vec<String>)> {
+    let preset = match optional_value("ACP_AGENT", env("ACP_AGENT"))?.as_deref() {
+        None => None,
+        Some("claude") => Some(("claude-agent-acp", &[][..])),
+        Some("codex") => Some(("codex-acp", &[][..])),
+        Some("opencode") => Some(("opencode", &["acp"][..])),
+        Some("agy") => Some(("agy", &["acp", "--process-per-session"][..])),
+        Some(_) => anyhow::bail!("ACP_AGENT must be claude, codex, opencode, or agy"),
+    };
+    let command = match (env("ACP_COMMAND"), preset) {
+        (Err(std::env::VarError::NotPresent), Some((command, _))) => command.into(),
+        (value, _) => required_value("ACP_COMMAND", value)?,
+    };
+    let args = match optional_value("ACP_ARGS", env("ACP_ARGS"))? {
+        Some(args) => serde_json::from_str::<Vec<String>>(&args)
+            .map_err(|_| anyhow::anyhow!("ACP_ARGS must be a JSON array of strings"))?,
+        None => preset
+            .map(|(_, args)| args.iter().map(|arg| (*arg).into()).collect())
+            .unwrap_or_default(),
+    };
+    Ok((command, args))
+}
+
+fn review_summarizer(
+    env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Arc<dyn Summarizer>> {
+    match optional_value("REVIEW_BACKEND", env("REVIEW_BACKEND"))?.as_deref() {
+        None | Some("api") => Ok(Arc::new(AnthropicSummarizer::new(
+            &required_value("ANTHROPIC_API_KEY", env("ANTHROPIC_API_KEY"))?,
+            &env("ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
+            &env("ANTHROPIC_API_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
+        )?)),
+        Some("acp") => {
+            let (command, args) = acp_launch(&env)?;
+            Ok(Arc::new(AcpSummarizer::new(command, args)))
+        }
+        Some(_) => anyhow::bail!("REVIEW_BACKEND must be api or acp"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -51,7 +102,7 @@ async fn main() -> Result<()> {
     let app_id = required_env("GITHUB_APP_ID")?;
     let key_path = required_env("GITHUB_PRIVATE_KEY_PATH")?;
     let bot_login = required_env("GITHUB_BOT_LOGIN")?;
-    let anthropic_key = required_env("ANTHROPIC_API_KEY")?;
+    let summarizer = review_summarizer(|name| std::env::var(name))?;
     let port: u16 = env_or("PORT", "3000")
         .parse()
         .context("PORT must be a number")?;
@@ -63,11 +114,7 @@ async fn main() -> Result<()> {
     let worker = Arc::new(Worker {
         tokens: Arc::new(TokenCache::new(source)),
         api: Arc::new(GithubRest::new(&github_api, &bot_login)?),
-        summarizer: Arc::new(AnthropicSummarizer::new(
-            &anthropic_key,
-            &env_or("ANTHROPIC_MODEL", "claude-haiku-5-5"),
-            &env_or("ANTHROPIC_API_URL", "https://api.anthropic.com"),
-        )?),
+        summarizer,
     });
 
     let (queue, store): (Arc<dyn JobQueue>, Arc<dyn DeliveryStore>) =
@@ -149,6 +196,90 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_env<'a>(
+        entries: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Result<String, std::env::VarError> + 'a {
+        |key| {
+            entries
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).into())
+                .ok_or(std::env::VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn api_is_the_default_and_requires_an_anthropic_key() {
+        for options in [&[][..], &[("REVIEW_BACKEND", "api")][..]] {
+            let err = review_summarizer(test_env(options)).err().unwrap();
+            assert_eq!(err.to_string(), "ANTHROPIC_API_KEY is not set");
+        }
+        assert!(review_summarizer(test_env(&[("ANTHROPIC_API_KEY", "key")])).is_ok());
+    }
+
+    #[test]
+    fn acp_requires_a_command_and_validates_json_arguments_but_needs_no_api_key() {
+        let mut entries = vec![("REVIEW_BACKEND", "acp")];
+        let err = review_summarizer(test_env(&entries)).err().unwrap();
+        assert_eq!(err.to_string(), "ACP_COMMAND is not set");
+        entries.push(("ACP_COMMAND", "python3"));
+        assert!(review_summarizer(test_env(&entries)).is_ok());
+        entries.push(("ACP_ARGS", r#"["path with spaces", "--some-arg"]"#));
+        assert!(review_summarizer(test_env(&entries)).is_ok());
+        entries[2].1 = r#"["private value", 12]"#;
+        let err = review_summarizer(test_env(&entries)).err().unwrap();
+        assert_eq!(err.to_string(), "ACP_ARGS must be a JSON array of strings");
+    }
+
+    #[test]
+    fn acp_agent_presets_select_stdio_commands() {
+        for (agent, expected_command, expected_args) in [
+            ("claude", "claude-agent-acp", &[][..]),
+            ("codex", "codex-acp", &[][..]),
+            ("opencode", "opencode", &["acp"][..]),
+            ("agy", "agy", &["acp", "--process-per-session"][..]),
+        ] {
+            let entries = [("REVIEW_BACKEND", "acp"), ("ACP_AGENT", agent)];
+            let (command, args) = acp_launch(&test_env(&entries)).unwrap();
+            assert_eq!(command, expected_command);
+            assert_eq!(args, expected_args);
+            assert!(review_summarizer(test_env(&entries)).is_ok());
+        }
+    }
+
+    #[test]
+    fn acp_command_and_args_override_preset_fields_independently() {
+        let command_entries = [
+            ("ACP_AGENT", "opencode"),
+            ("ACP_COMMAND", "/path to/wrapper"),
+        ];
+        let (command, args) = acp_launch(&test_env(&command_entries)).unwrap();
+        assert_eq!(command, "/path to/wrapper");
+        assert_eq!(args, ["acp"]);
+
+        let args_entries = [("ACP_AGENT", "agy"), ("ACP_ARGS", "[]")];
+        let (command, args) = acp_launch(&test_env(&args_entries)).unwrap();
+        assert_eq!(command, "agy");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn invalid_acp_agent_does_not_select_a_command() {
+        let err = acp_launch(&test_env(&[("ACP_AGENT", "private value")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ACP_AGENT must be claude, codex, opencode, or agy"
+        );
+    }
+
+    #[test]
+    fn invalid_backend_does_not_fall_back_to_api() {
+        let err = review_summarizer(test_env(&[("REVIEW_BACKEND", "other")]))
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "REVIEW_BACKEND must be api or acp");
+    }
 
     #[test]
     fn missing_required_value_is_rejected() {

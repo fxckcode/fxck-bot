@@ -14,7 +14,7 @@ The bot posts or updates a single `## Summary` comment and applies any matching 
 
 ## Privacy and data handling
 
-**The bot sends the PR title, body, and diff to Anthropic's Messages API** (`${ANTHROPIC_API_URL}/v1/messages`). It truncates the diff at a 60,000 UTF-8 byte cutoff, before adding a truncation marker. It does not automatically redact secrets from any of these fields. Review what the team is allowed to share with Anthropic before installing the app.
+**The bot sends the PR title, body, and diff to the selected review backend**: Anthropic's Messages API (`${ANTHROPIC_API_URL}/v1/messages`) by default, or a local ACP agent that can send the prompt to its own model provider and store it in local session files. The bot truncates the diff at a 60,000 UTF-8 byte cutoff, before adding a truncation marker. It does not automatically redact secrets from any of these fields. Review what the team is allowed to share with the selected provider before installing the app.
 
 Redis stores raw webhook payloads in the job queue and retains payloads for dead-lettered jobs in `fxckbot:dead`. Restrict access to Redis and don't share raw queue dumps. Use non-sensitive sandbox repositories for the pilot. If you use Smee in development, its relay also receives the webhook payloads. Smee channels are unauthenticated: use them only with non-sensitive sandbox repositories, and do not share the channel URL.
 
@@ -22,7 +22,7 @@ Redis stores raw webhook payloads in the job queue and retains payloads for dead
 
 - Docker Engine with the Compose plugin
 - A GitHub account or organization that can register a GitHub App and approve installation on the pilot repositories
-- An Anthropic API key
+- An Anthropic API key (default), or a preinstalled and signed-in ACP agent
 - A public HTTPS endpoint for the shared-pilot reverse proxy (or Node.js with `npx` for development-only Smee testing)
 
 ## Register a GitHub App
@@ -50,13 +50,36 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `GITHUB_PRIVATE_KEY_PATH` | Yes outside Compose | Path the bot reads; Compose sets `/run/secrets/github-app.pem` |
 | `GITHUB_PRIVATE_KEY_HOST_PATH` | No (Compose only) | Host path to the private key; defaults to `./github-app.pem` |
 | `GITHUB_BOT_LOGIN` | Yes | App bot login, such as `my-app[bot]` |
-| `ANTHROPIC_API_KEY` | Yes | API key used for summaries |
-| `ANTHROPIC_MODEL` | No | Model name; defaults to `claude-haiku-5-5` |
-| `ANTHROPIC_API_URL` | No | Anthropic API base URL; defaults to `https://api.anthropic.com` |
+| `REVIEW_BACKEND` | No | `api` (default) or `acp`; applies to all reviews for this bot process |
+| `ANTHROPIC_API_KEY` | In API mode | API key used for summaries |
+| `ANTHROPIC_MODEL` | No (API only) | Model name; defaults to `claude-haiku-5-5` |
+| `ANTHROPIC_API_URL` | No (API only) | Anthropic API base URL; defaults to `https://api.anthropic.com` |
+| `ACP_AGENT` | No (ACP only) | Preset: `claude`, `codex`, `opencode`, or `agy` |
+| `ACP_COMMAND` | In ACP mode without a preset | ACP v1 stdio executable or wrapper on `PATH`, or an absolute path. Overrides the preset executable. |
+| `ACP_ARGS` | No (ACP only) | JSON array of strings replacing the preset arguments. Defaults to `[]` without a preset. No shell expansion. |
 | `GITHUB_API_URL` | No | GitHub API base URL; defaults to `https://api.github.com` |
 | `PORT` | No | Bot listener port, or host loopback port with Compose; defaults to `3000` |
 | `REDIS_URL` | No | Compose sets `redis://redis:6379`. For a local process, use e.g. `redis://127.0.0.1:6390`. Unset, the bot uses an in-memory queue and dedupe store that are lost on restart. |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
+
+### Use a local agent over ACP
+
+Set `REVIEW_BACKEND=acp` and choose one of these `ACP_AGENT` presets. Install the executable in the agent runtime and sign in there as its runtime user before starting the bot.
+
+| `ACP_AGENT` | Default command | Sign in ahead of time |
+| --- | --- | --- |
+| `claude` | [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) | `claude auth login` |
+| `codex` | [`codex-acp`](https://github.com/agentclientprotocol/codex-acp) | `codex login` |
+| `opencode` | [`opencode acp`](https://opencode.ai/docs/cli/acp/) | `opencode auth login`; configure your provider and model in OpenCode |
+| `agy` | [`agy acp --process-per-session`](https://antigravity.google/docs/cli/acp/) | Start `agy` interactively or use `agy acp --login` for a personal Google Account |
+
+Claude and Codex require their separate ACP adapters; their regular CLIs alone do not serve ACP. `ANTHROPIC_API_KEY` is not needed in ACP mode, and the bot does not fall back to the API.
+
+Use a dedicated, isolated agent runtime: allow access only to its own credentials, config, scratch files, and model provider. Do not give it access to the bot's GitHub App private key, Redis, or other host credentials or checkouts. Disable native tools or configure the agent to ask or deny rather than auto-approve tool actions. Use `ACP_COMMAND` to point to an isolation wrapper if necessary; the preset arguments are still passed unless you replace them with `ACP_ARGS`. The stock Docker image does **not** include the agents or host CLI logins. Run the bot as a service on the host with an isolated ACP wrapper, or use a custom container deployment with the agent and its own login available.
+
+The bot starts a fresh ACP session in an empty directory for every review attempt, supplies no MCP servers, and does not offer filesystem or terminal methods. It denies permission requests with `reject_once` when available, otherwise cancels the request. It asks the Claude adapter to disable tools and sets Codex to read-only with shell and web search disabled. The child gets a limited environment (including `PATH`, `HOME`, and supported CLI home and executable overrides), not the bot's API keys or webhook secret. These precautions do not sandbox an arbitrary adapter or its native tools; only run a trusted adapter in an isolated runtime.
+
+ACP attempts time out after three minutes. If a prompt is in flight, the bot sends `session/cancel`, answers remaining permission requests with `cancelled`, and forcibly stops the agent if the prompt does not finish within 500 ms. The bot reports fixed messages for known errors (including authentication, rate limits, and quota) without logging raw provider error details. ACP uses the same job retry handling as the API.
 
 ## Start the services and connect the webhook
 
@@ -127,12 +150,12 @@ After correcting the signature problem or restoring Redis connectivity, open the
 
 ### After `202 Accepted`
 
-`202` from the bot means the signature and required headers passed validation and the delivery was queued or ignored as a duplicate or unsupported event (including `ping`). It does not mean that GitHub or Anthropic API calls or the PR update succeeded. If testing with Smee in development, GitHub shows the relay's response; use the Smee client output to check the status returned by the bot.
+`202` from the bot means the signature and required headers passed validation and the delivery was queued or ignored as a duplicate or unsupported event (including `ping`). It does not mean that the review backend, GitHub API calls, or the PR update succeeded. If testing with Smee in development, GitHub shows the relay's response; use the Smee client output to check the status returned by the bot.
 
 1. Use the log result to decide what to do:
    - **`job done`**: check for `Posted` versus `Skipped`. An unsupported PR action or non-user sender is skipped even though the delivery was queued.
    - **`job failed, will retry`**: check `err` and `attempt`. The worker tries up to three times, waiting 5 seconds after the first failure and 30 seconds after the second. Let those retries finish.
-   - **`job dead-lettered`**: the attempts ran out. Check the logged error and fix the cause (for example, installation permissions or Anthropic credentials). Exhausted jobs go to Redis list `fxckbot:dead`, which contains raw payloads.
+   - **`job dead-lettered`**: the attempts ran out. Check the logged error and fix the cause (for example, installation permissions, Anthropic credentials, or the ACP agent's login). Exhausted jobs go to Redis list `fxckbot:dead`, which contains raw payloads.
    - **`duplicate delivery ignored`**: no new job was queued. Redis normally keeps `fxckbot:delivery:<id>` for seven days; the worker releases it after dead-lettering so a manual redelivery can run again. If the logs show `could not release dedupe mark` or `retry scheduling failed`, investigate the Redis error before redelivering.
    - **`job dropped: unusable payload`**: the worker did not retry. Check the webhook source and use a fresh qualifying event once the payload issue is resolved.
 
@@ -140,6 +163,8 @@ After correcting the signature problem or restoring Redis connectivity, open the
 2. After correcting the cause of a dead-lettered job, open the original delivery in **Recent Deliveries** and click **Redeliver**. GitHub reuses the delivery ID, so trace it again and confirm `job done` with `Posted` and the resulting PR comment. Redelivery while the dedupe mark still exists can return another `202` without reprocessing.
 
 ## Local development and tests
+
+The ACP tests use a local fake agent and require `python3` on `PATH`. No model credentials are needed.
 
 ```sh
 docker compose up -d redis

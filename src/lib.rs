@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod anthropic;
 pub mod github_api;
 pub mod github_auth;

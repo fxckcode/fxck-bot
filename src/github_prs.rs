@@ -193,6 +193,9 @@ mod tests {
         async fn installation_ids(&self) -> Result<Vec<i64>, PortError> {
             Ok(self.0.clone())
         }
+        async fn installation_for(&self, _repo: &str) -> Result<Option<i64>, PortError> {
+            unreachable!()
+        }
     }
 
     #[async_trait]

@@ -1,4 +1,4 @@
-//! Stdio Agent Client Protocol (v1) adapter for the `Summarizer` port.
+//! Stdio Agent Client Protocol (v1) adapter for the `Agent` and `Summarizer` ports.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use crate::ports::{PortError, PrInput, Summarizer, Summary};
+use crate::ports::{Agent, PortError, PrInput, Summarizer, Summary};
 use crate::prompt::{build_user_prompt, parse_summary, system_prompt};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
@@ -17,21 +17,21 @@ const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-pub struct AcpSummarizer {
+pub struct AcpAgent {
     command: String,
     args: Vec<String>,
 }
 
-impl AcpSummarizer {
+impl AcpAgent {
     pub fn new(command: String, args: Vec<String>) -> Self {
         Self { command, args }
     }
 
-    async fn summarize_with_timeout(
+    async fn ask_with_timeout(
         &self,
-        input: &PrInput,
+        prompt: &str,
         review_timeout: Duration,
-    ) -> Result<Summary, PortError> {
+    ) -> Result<String, PortError> {
         let workspace =
             tempfile::tempdir().map_err(|_| PortError("could not create ACP workspace".into()))?;
         let cwd = workspace
@@ -76,7 +76,7 @@ impl AcpSummarizer {
             cancelling: false,
             frame: Vec::new(),
         };
-        let review = timeout(review_timeout, client.review(&cwd, input)).await;
+        let review = timeout(review_timeout, client.ask(&cwd, prompt)).await;
         let force_kill = if review.is_err()
             && let Some(session_id) = client.pending_prompt.take()
         {
@@ -96,9 +96,21 @@ impl AcpSummarizer {
 }
 
 #[async_trait]
-impl Summarizer for AcpSummarizer {
+impl Summarizer for AcpAgent {
     async fn summarize(&self, input: &PrInput) -> Result<Summary, PortError> {
-        self.summarize_with_timeout(input, REVIEW_TIMEOUT).await
+        let reply = self
+            .ask(&system_prompt(), &build_user_prompt(input))
+            .await?;
+        parse_summary(&reply)
+    }
+}
+
+#[async_trait]
+impl Agent for AcpAgent {
+    async fn ask(&self, instructions: &str, data: &str) -> Result<String, PortError> {
+        let prompt =
+            format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}");
+        self.ask_with_timeout(&prompt, REVIEW_TIMEOUT).await
     }
 }
 
@@ -114,11 +126,7 @@ struct Client {
 }
 
 impl Client {
-    async fn review(
-        &mut self,
-        cwd: &std::path::Path,
-        input: &PrInput,
-    ) -> Result<Summary, PortError> {
+    async fn ask(&mut self, cwd: &std::path::Path, prompt: &str) -> Result<String, PortError> {
         let mut text = String::new();
         let init = self
             .request(
@@ -162,7 +170,7 @@ impl Client {
                     "sessionId": session_id,
                     "prompt": [{
                         "type": "text",
-                        "text": format!("{}\nDo not use tools. Use only the PR data below.\n\n{}", system_prompt(), build_user_prompt(input))
+                        "text": prompt
                     }]
             }
         }))
@@ -174,7 +182,7 @@ impl Client {
         if result["stopReason"] != "end_turn" {
             return Err(PortError("ACP agent did not complete its turn".into()));
         }
-        parse_summary(&text)
+        Ok(text)
     }
 
     async fn cancel_prompt(&mut self, session_id: &str) -> Result<(), PortError> {
@@ -329,7 +337,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("status");
-            let agent = AcpSummarizer::new(
+            let agent = AcpAgent::new(
                 "python3".into(),
                 vec![
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
@@ -342,9 +350,14 @@ mod tests {
                 body: String::new(),
                 diff: "+hello\n".into(),
             };
+            let prompt = format!(
+                "{}\nDo not use tools.\n{}",
+                system_prompt(),
+                build_user_prompt(&input)
+            );
             let err = timeout(
                 Duration::from_secs(5),
-                agent.summarize_with_timeout(&input, Duration::from_secs(1)),
+                agent.ask_with_timeout(&prompt, Duration::from_secs(1)),
             )
             .await
             .expect("agent must not outlive the cancellation grace")

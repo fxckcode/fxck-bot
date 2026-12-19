@@ -11,7 +11,7 @@ const FOOTER_CHARS: usize = 60;
 const MAX_TITLE_CHARS: usize = 80;
 
 /// Makes untrusted text inert: one line, no markdown, mentions or automatic links.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     for (i, c) in line.chars().enumerate() {

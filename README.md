@@ -34,6 +34,7 @@ Redis stores raw webhook payloads in the job queue and retains payloads for dead
 3. Under **Webhook**, leave **Active** checked, enter the URL from step 1, and set a strong random webhook secret. Save that same value as `GITHUB_WEBHOOK_SECRET` on the bot host.
 4. Under **Repository permissions**, grant only:
    - **Metadata: Read-only** (automatically granted by GitHub)
+   - **Contents: Read-only** (required to fetch PR diffs from private repositories)
    - **Pull requests: Read and write**
    - **Issues: Read and write**
 5. Under **Subscribe to events**, select **Pull request**. If the pilot repositories are all under the app owner's account, select **Only on this account** for installation scope, then click **Create GitHub App**. Choose **Any account** only if the pilot needs an installation on another account.

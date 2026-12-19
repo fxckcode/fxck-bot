@@ -13,6 +13,8 @@ use crate::ports::{Agent, PortError, PrInput, Summarizer, Summary};
 use crate::prompt::{build_user_prompt, parse_summary, system_prompt};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
+const QUOTA_EXHAUSTED: &str =
+    "ACP provider quota exhausted; check the provider account or select another model";
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
@@ -110,8 +112,22 @@ impl Agent for AcpAgent {
     async fn ask(&self, instructions: &str, data: &str) -> Result<String, PortError> {
         let prompt =
             format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}");
-        self.ask_with_timeout(&prompt, REVIEW_TIMEOUT).await
+        let reply = self.ask_with_timeout(&prompt, REVIEW_TIMEOUT).await?;
+        if is_quota_notice(&reply) {
+            return Err(PortError(QUOTA_EXHAUSTED.into()));
+        }
+        Ok(reply)
     }
+}
+
+/// Some agents end a turn normally with a notice instead of reporting an error.
+/// Every real answer is a JSON object.
+fn is_quota_notice(reply: &str) -> bool {
+    let text = reply.to_lowercase();
+    !text.contains('{')
+        && ["quota", "usage limit", "rate limit"]
+            .iter()
+            .any(|notice| text.contains(notice))
 }
 
 const PROMPT_ID: u64 = 3;
@@ -314,9 +330,7 @@ fn rpc_error(method: &str, error: &Value) -> PortError {
         (Some(-32000), _, _) | (_, Some(401), _) => {
             "ACP authentication required; sign in as the agent's runtime user"
         }
-        (_, Some(402), _) | (_, _, Some("provider.free-limit")) => {
-            "ACP provider quota exhausted; check the provider account or select another model"
-        }
+        (_, Some(402), _) | (_, _, Some("provider.free-limit")) => QUOTA_EXHAUSTED,
         (_, Some(403), _) => "ACP provider access denied; check the account's model access",
         (_, Some(429), _) => "ACP provider rate limited the request; retry later",
         (_, Some(500..=599), _) => "ACP provider unavailable; retry later",
@@ -328,6 +342,19 @@ fn rpc_error(method: &str, error: &Value) -> PortError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_notices_are_told_apart_from_answers() {
+        for notice in [
+            "\n⚠ Individual quota reached. Resets in 12h4m57s.\n",
+            "You've hit your usage limit.",
+        ] {
+            assert!(is_quota_notice(notice), "{notice}");
+        }
+        for answer in [r#"{"summary": "Adds a quota check"}"#, "Looks fine", ""] {
+            assert!(!is_quota_notice(answer), "{answer}");
+        }
+    }
 
     #[tokio::test]
     async fn acp_prompt_timeout_cancels_then_kills_an_unresponsive_agent() {

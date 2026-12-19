@@ -27,22 +27,36 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// The title stays outside the link: Discord shows escapes literally inside link text.
+/// No "opened" before the age: Discord writes it in the reader's language.
 fn pr_line(pr: &OpenPr) -> String {
     let ci = match pr.ci {
-        CiState::Passing => "passing",
-        CiState::Failing => "failing",
-        CiState::Pending => "pending",
-        CiState::Unknown => "unknown",
+        CiState::Passing => " · CI passing",
+        CiState::Failing => " · CI failing",
+        CiState::Pending => " · CI pending",
+        CiState::Unknown => "",
     };
     format!(
-        "- [#{}](<{}>) {} · `{}` · opened <t:{}:R> · CI {ci}{}",
+        "- [#{}](<{}>) {} · {} · <t:{}:R>{ci}{}",
         pr.number,
         pr.url,
         plain(&pr.title),
-        pr.author,
+        plain(&pr.author),
         pr.created_at,
         if pr.draft { " · draft" } else { "" },
     )
+}
+
+/// The repository's pull request page, taken from a PR link so it also works on GitHub Enterprise.
+fn header(repo: &RepoPrs) -> String {
+    let page = repo.prs.first().and_then(|pr| pr.url.rsplit_once("/pull/"));
+    match page {
+        Some((base, _)) => format!(
+            "**[{}](<{base}/pulls>)** · {} open\n",
+            repo.repo, repo.total
+        ),
+        None => format!("**{}** · {} open\n", plain(&repo.repo), repo.total),
+    }
 }
 
 pub fn render(repos: &[RepoPrs]) -> String {
@@ -54,7 +68,7 @@ pub fn render(repos: &[RepoPrs]) -> String {
     let mut shown = 0;
     let mut out = String::new();
     'repos: for repo in repos {
-        let mut header = format!("**{}** ({} open)\n", repo.repo, repo.total);
+        let mut header = header(repo);
         for pr in &repo.prs {
             let line = format!("{header}{}\n", pr_line(pr));
             if out.chars().count() + line.chars().count() > MAX_CHARS - FOOTER_CHARS {
@@ -104,9 +118,9 @@ mod tests {
         };
         assert_eq!(
             render(&[repo("o/r", vec![pr(7, "First"), draft])]),
-            "**o/r** (2 open)\n\
-             - [#7](<https://github.com/o/r/pull/7>) First · `ana` · opened <t:86400:R> · CI passing\n\
-             - [#8](<https://github.com/o/r/pull/8>) Second · `ana` · opened <t:86400:R> · CI unknown · draft"
+            "**[o/r](<https://github.com/o/r/pulls>)** · 2 open\n\
+             - [#7](<https://github.com/o/r/pull/7>) First · ana · <t:86400:R> · CI passing\n\
+             - [#8](<https://github.com/o/r/pull/8>) Second · ana · <t:86400:R> · draft"
         );
     }
 

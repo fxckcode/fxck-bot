@@ -95,7 +95,7 @@ ACP attempts time out after three minutes. If a prompt is in flight, the bot sen
 
 **Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.
 
-CI shows as `unknown` when no checks ran or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
+A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
 
 ## Start the services and connect the webhook
 

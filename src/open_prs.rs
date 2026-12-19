@@ -1,4 +1,4 @@
-//! The `/prs` capability: renders open pull requests as one chat message.
+//! The `/prs` capability: shows open pull requests as a chat message or as suggestions.
 
 use std::fmt::Write;
 
@@ -9,6 +9,9 @@ const MAX_CHARS: usize = 2_000;
 /// Room kept for the "not shown" line.
 const FOOTER_CHARS: usize = 60;
 const MAX_TITLE_CHARS: usize = 80;
+/// Discord's limits for suggested option values.
+const MAX_CHOICES: usize = 25;
+const CHOICE_CHARS: usize = 100;
 
 /// Makes untrusted text inert: one line, no markdown, mentions or automatic links.
 pub(crate) fn plain(text: &str) -> String {
@@ -85,6 +88,25 @@ pub fn render(repos: &[RepoPrs]) -> String {
     out.trim_end().to_owned()
 }
 
+/// Up to 25 open PRs matching every typed word, as (label, `owner/repo#number`).
+pub fn suggest(repos: &[RepoPrs], typed: &str) -> Vec<(String, String)> {
+    let words: Vec<_> = typed.split_whitespace().map(str::to_lowercase).collect();
+    let mut out = Vec::new();
+    for repo in repos {
+        let name = repo.repo.rsplit('/').next().unwrap_or(&repo.repo);
+        for pr in &repo.prs {
+            let value = format!("{}#{}", repo.repo, pr.number);
+            let text = format!("{value} {} {}", pr.title, pr.author).to_lowercase();
+            if value.chars().count() <= CHOICE_CHARS && words.iter().all(|w| text.contains(w)) {
+                let label = format!("{name}#{} {}", pr.number, pr.title);
+                out.push((label.chars().take(CHOICE_CHARS).collect(), value));
+            }
+        }
+    }
+    out.truncate(MAX_CHOICES);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +162,35 @@ mod tests {
         )]);
         assert_eq!(out.lines().count(), 2, "the title stays on one line");
         assert!(out.contains(r"\*\*x\*\* \<\@1\> \[a\]\(https\://evil\) \# big \`c\`"));
+    }
+
+    #[test]
+    fn suggestions_match_every_word_in_any_field() {
+        let repos = [
+            repo("o/api", vec![pr(1, "Fix login"), pr(2, "Add search")]),
+            repo("o/web", vec![pr(3, "Fix search")]),
+        ];
+        let values = |typed: &str| -> Vec<String> {
+            suggest(&repos, typed).into_iter().map(|s| s.1).collect()
+        };
+        assert_eq!(values(""), ["o/api#1", "o/api#2", "o/web#3"]);
+        assert_eq!(values("SEARCH fix"), ["o/web#3"]);
+        assert_eq!(values("api#2"), ["o/api#2"]);
+        assert_eq!(values("ana login"), ["o/api#1"]);
+        assert!(values("nothing").is_empty());
+        assert_eq!(suggest(&repos, "login")[0].0, "api#1 Fix login");
+    }
+
+    #[test]
+    fn suggestions_stay_within_discord_limits() {
+        let long = repo("o/r", (1..=30).map(|n| pr(n, &"é".repeat(200))).collect());
+        let huge_name = repo(&format!("o/{}", "r".repeat(100)), vec![pr(1, "x")]);
+        let out = suggest(&[huge_name, long], "");
+        assert_eq!(out.len(), 25);
+        assert!(
+            out.iter()
+                .all(|(l, v)| l.chars().count() <= 100 && v.chars().count() <= 100)
+        );
     }
 
     #[test]

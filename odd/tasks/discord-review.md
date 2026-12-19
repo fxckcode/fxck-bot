@@ -12,9 +12,13 @@ Branch: feat/discord-review (on top of feat/discord-prs) | Delivery: ask-on-risk
 - S7: The access rules of `/prs` apply, suggestions included. At most two reviews run at once.
 
 ## Tasks
-- [ ] T1 (S1,S3,S4,S6) agent port, numbered diff, review service, GitHub adapter | inline | commit:
-- [ ] T2 (S1,S2,S5,S7) Discord command, wiring, README | inline | commit:
+- [x] T1 (S1,S3,S4,S6) agent port, numbered diff, review service, GitHub adapter | inline | commit: bd4ea04 (RED 15/15 observed)
+- [x] T2 (S1,S2,S5,S7) Discord command, wiring, README | inline | commit: the one adding this line (RED 2/2 observed)
 
 ## Log
 - L1 (2026-12-19): "si dale", accepting: "¿Sigo con `/review`, para elegir Claude, Codex o agy desde Discord y recibir los hallazgos en el PR?"
 - L2: Models miscount diff lines and GitHub rejects a whole review if one comment is outside the diff, so the prompt numbers the lines and every location is checked before publishing.
+- L3: Evidence: 112 tests pass on Linux, clippy clean. On native Windows the same 4 ACP tests that use the Python fake agent still fail.
+- L4: Live check as a user in Discord, on three copies of a PR with four planted defects (SQL injection, page offset, missing active filter, exposed password hash). claude 15 s, codex 21 s, agy 52 s: each found all four and every comment landed on a valid line. One run per agent, not a benchmark. An uninstalled repository and unusable text get a clear answer.
+- L5: Not exercised live: a truncated diff, a finding outside the diff, two simultaneous reviews and an agent timeout (unit tests cover the first three).
+- L6: Risk: item 2 (untrusted PR text reaches an agent whose output is published on GitHub; access control for a command that writes).

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use fxck_bot::{
     github_auth::{GithubAppSource, TokenCache},
     github_prs::GithubOpenPrs,
     memory::InMemoryQueue,
-    ports::{DeliveryStore, JobQueue, Summarizer},
+    ports::{Agent, DeliveryStore, JobQueue, Summarizer},
     redis_adapters::{self, RedisQueue},
+    review::{ReviewService, Reviews, parse_agents},
     runner::{Runner, default_backoff},
     webhook::{self, AppState},
     worker::Worker,
@@ -94,6 +96,25 @@ fn review_summarizer(
     }
 }
 
+/// Agents offered by `/review`. `None` when reviews are not configured.
+fn review_agents(
+    env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<BTreeMap<String, Arc<dyn Agent>>>> {
+    let Some(json) = optional_value("REVIEW_AGENTS", env("REVIEW_AGENTS"))?
+        .filter(|json| !json.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let agents = parse_agents(&json)?.into_iter().map(|(name, mut argv)| {
+        let command = argv.remove(0);
+        (
+            name,
+            Arc::new(AcpAgent::new(command, argv)) as Arc<dyn Agent>,
+        )
+    });
+    Ok(Some(agents.collect()))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -106,6 +127,7 @@ async fn main() -> Result<()> {
     let bot_login = required_env("GITHUB_BOT_LOGIN")?;
     let summarizer = review_summarizer(|name| std::env::var(name))?;
     let discord_config = discord::Config::from_env(|name| std::env::var(name))?;
+    let agents = review_agents(|name| std::env::var(name))?;
     let port: u16 = env_or("PORT", "3000")
         .parse()
         .context("PORT must be a number")?;
@@ -171,11 +193,14 @@ async fn main() -> Result<()> {
     });
 
     let discord_task = discord_config.map(|config| {
+        let reviews = agents.map(|agents| {
+            Arc::new(ReviewService::new(tokens.clone(), api.clone(), agents)) as Arc<dyn Reviews>
+        });
         let prs = Arc::new(GithubOpenPrs::new(tokens, api));
         let shutdown = stopped(stop_rx.clone());
         tokio::spawn(async move {
             // Pull request webhooks keep working without Discord.
-            if let Err(err) = discord::run(config, prs, shutdown).await {
+            if let Err(err) = discord::run(config, prs, reviews, shutdown).await {
                 tracing::error!("Discord stopped, restart the bot to reconnect: {err:#}");
             }
         })
@@ -290,6 +315,21 @@ mod tests {
             err.to_string(),
             "ACP_AGENT must be claude, codex, opencode, or agy"
         );
+    }
+
+    #[test]
+    fn review_agents_are_optional_but_never_silently_wrong() {
+        let agents = |value| review_agents(test_env(&[("REVIEW_AGENTS", value)]));
+        assert!(review_agents(test_env(&[])).unwrap().is_none());
+        assert!(agents(" ").unwrap().is_none());
+        assert_eq!(
+            agents(r#"{"codex": ["codex-acp"]}"#)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(agents("codex").is_err());
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-/// Quotes shorter than this many letters and digits, like `}`, prove nothing.
-const MIN_QUOTE_CHARS: usize = 3;
+/// Quotes with fewer letters and digits appear by chance, so they must match whole lines.
+const MIN_QUOTE_CHARS: usize = 8;
 
 #[derive(Default)]
 struct FileLines {
@@ -52,23 +52,33 @@ fn without_markers(line: &str) -> &str {
     line.strip_prefix(['+', '-']).unwrap_or(line)
 }
 
-/// Finds consecutive `lines` containing the `quote` lines. Of several, the one closest to `hint`.
+/// Finds consecutive `lines` containing the `quote` lines and returns the line to comment on:
+/// `hint` when it is one of them, otherwise the last one. When the quote appears several times,
+/// the place closest to `hint` wins, or the first one without a hint.
 fn find(lines: &[(u32, String)], quote: &[String], hint: Option<u32>) -> Option<u32> {
+    let letters = quote.iter().flat_map(|l| l.chars());
+    let short = letters.filter(|c| c.is_alphanumeric()).count() < MIN_QUOTE_CHARS;
     let lines: Vec<_> = lines.iter().filter(|(_, text)| !text.is_empty()).collect();
-    let matches = lines.windows(quote.len()).filter(|window| {
-        window
-            .iter()
-            .zip(quote)
-            .all(|((_, text), quoted)| text.contains(quoted.as_str()))
-    });
-    matches
-        .map(|window| {
-            let (first, last) = (window[0].0, window[window.len() - 1].0);
-            hint.filter(|h| window.iter().any(|(n, _)| n == h))
-                .map_or((last, hint.map_or(first, |h| h.abs_diff(last))), |h| (h, 0))
-        })
-        .min_by_key(|(_, distance)| *distance)
-        .map(|(line, _)| line)
+    let mut best: Option<(u32, u32)> = None;
+    for window in lines.windows(quote.len()) {
+        let matches = window.iter().zip(quote).all(|((_, text), quoted)| {
+            if short {
+                text == quoted
+            } else {
+                text.contains(quoted.as_str())
+            }
+        });
+        if !matches {
+            continue;
+        }
+        let quoted_hint = hint.filter(|h| window.iter().any(|(n, _)| n == h));
+        let line = quoted_hint.unwrap_or(window[window.len() - 1].0);
+        let distance = hint.map_or(0, |h| h.abs_diff(line));
+        if best.is_none_or(|(closest, _)| distance < closest) {
+            best = Some((distance, line));
+        }
+    }
+    best.map(|(_, line)| line)
 }
 
 impl NumberedDiff {
@@ -121,8 +131,7 @@ impl NumberedDiff {
             lines.filter(|l| !l.is_empty()).collect()
         };
         for quoted in [clean(|l| l), clean(without_markers)] {
-            let letters = quoted.iter().flat_map(|l| l.chars());
-            if letters.filter(|c| c.is_alphanumeric()).count() < MIN_QUOTE_CHARS {
+            if !quoted.iter().any(|l| l.contains(char::is_alphanumeric)) {
                 continue;
             }
             if let Some(line) = find(&file.new, &quoted, hint) {
@@ -191,9 +200,10 @@ diff --git a/gone.rs b/gone.rs
     #[test]
     fn quotes_are_found_whatever_their_spacing_or_copied_markers() {
         for (quote, line) in [
-            ("new code", 11),
+            ("++ new code", 11),
             ("  keep   one ", 10),
-            ("end", 14),
+            ("end two", 14),
+            ("code\nmore cod", 13),
             ("new code\nmore code", 13),
             ("   13 +more code\n   14  end two", 14),
             ("+++ new code", 11),
@@ -215,7 +225,7 @@ diff --git a/gone.rs b/gone.rs
 
     #[test]
     fn removed_code_has_no_line() {
-        assert_eq!(locate("a b.rs", "old code", None), Some(Place::Removed));
+        assert_eq!(locate("a b.rs", "-- old code", None), Some(Place::Removed));
         assert_eq!(locate("gone.rs", "bye now", None), Some(Place::Removed));
     }
 
@@ -226,6 +236,8 @@ diff --git a/gone.rs b/gone.rs
             ("a b.rs", "bye now"),
             ("a b.rs", "end two\nkeep one"),
             ("a b.rs", "{ }"),
+            ("a b.rs", "end"),
+            ("a b.rs", "code"),
             ("a b.rs", ""),
             ("other.rs", "new code"),
         ] {

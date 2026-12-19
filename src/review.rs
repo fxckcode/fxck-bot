@@ -92,7 +92,8 @@ struct Finding {
     path: String,
     #[serde(default)]
     line: Option<u32>,
-    /// Code quoted from the diff.
+    /// Code quoted from the diff. Without it, only this finding is discarded.
+    #[serde(default)]
     evidence: String,
     severity: Severity,
     title: String,
@@ -612,11 +613,22 @@ mod tests {
             "no json",
             r#"{"summary": "", "findings": []}"#,
             r#"{"summary": "S"}"#,
-            r#"{"summary": "S", "findings": [{"path": "a", "severity": "major", "title": "t", "failure": "f", "fix": "x"}]}"#,
         ] {
             let err = parse_reply(bad).unwrap_err().to_string();
             assert_eq!(err, "the reply was not understood", "{bad}");
         }
+    }
+
+    #[test]
+    fn a_finding_without_a_quote_is_dropped_alone() {
+        let reply = parse_reply(
+            r#"{"summary": "S", "findings": [
+              {"path": "a.rs", "severity": "critical", "title": "no quote", "failure": "f", "fix": "x"},
+              {"path": "a.rs", "evidence": "one", "severity": "major", "title": "quoted", "failure": "f", "fix": "x"}]}"#,
+        )
+        .unwrap();
+        let kept = locate(reply.findings, &NumberedDiff::parse(DIFF));
+        assert_eq!((kept.len(), kept[0].title.as_str()), (1, "quoted"));
     }
 
     #[test]

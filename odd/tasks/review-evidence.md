@@ -29,3 +29,4 @@ Branch: feat/review-evidence (on top of feat/discord-review) | Delivery: stacked
 - L5: These runs used up the user's agy quota. agy answers with a plain text notice and ends the turn normally, so the bot reported "not understood"; it now reports an exhausted quota.
 - L6: Reviews take about twice as many model calls when there are findings.
 - L7: Skill locations checked in the official docs: Codex and Antigravity read `.agents/skills`; all three read `AGENTS.md` (Claude Code from 2.1.277, when there is no `CLAUDE.md`).
+- L8: Native review (risk, reliability, readability) of the first commit approved with five non-blocking notes. Fixed three: a finding without a quote no longer loses the whole review, quotes with fewer than 8 letters or digits must match whole lines, and the choice of line is simpler. Left: the quota notice also matches other plain text that mentions a quota, which only changes the error message.

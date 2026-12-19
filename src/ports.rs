@@ -142,6 +142,17 @@ pub struct OpenPr {
     /// Unix seconds.
     pub created_at: i64,
     pub ci: CiState,
+    /// The latest review by this bot.
+    pub last_review: Option<LastReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReview {
+    pub url: String,
+    /// Unix seconds.
+    pub at: i64,
+    /// Whether it covers the latest commit.
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

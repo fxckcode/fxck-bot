@@ -8,7 +8,7 @@
 
 ## How it works
 
-The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no comment triggers. `/prs` and `/review` run from [Discord](#connect-discord-optional). Editing only the PR title or body does not trigger a run.
+The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no comment triggers. `/prs`, `/review`, and `/status` run from [Discord](#connect-discord-optional). Editing only the PR title or body does not trigger a run.
 
 The bot posts or updates a single `## Summary` comment and applies any matching labels from its allow-list: `bug`, `feature`, `docs`, `refactor`, `tests`, `chore`, and `dependencies`. A successful run can apply no labels.
 
@@ -88,7 +88,13 @@ ACP attempts time out after three minutes. If a prompt is in flight, the bot sen
 
 ### Connect Discord (optional)
 
-`/prs` lists the open pull requests of every repository where the GitHub App is installed, with author, age, and CI state. It does not use a model. The bot connects out to Discord, so this needs no public URL.
+| Command | What it does |
+| --- | --- |
+| `/prs` | Lists the open pull requests of every repository where the GitHub App is installed, in pages, with author, age, CI state, and whether the bot reviewed the latest commit |
+| `/review` | Reviews one pull request and shows each step as it happens. See [Review from Discord](#review-from-discord) |
+| `/status` | Shows running and latest reviews. It updates by itself for 14 minutes |
+
+Only `/review` uses a model. The bot connects out to Discord, so it needs no public URL.
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications), create an application. Under **Bot**, reset the token and save it as `DISCORD_TOKEN`. Keep it as private as a password. No privileged intents are needed.
 2. Under **Installation**, use a guild install with the `bot` and `applications.commands` scopes and no permissions, then open the install link to add the bot to your server.
@@ -117,7 +123,7 @@ Agents must prove what they report:
 
 The rules are in [`.agents/skills`](.agents/skills), and you can use them without the bot. Claude Code, Codex, and Antigravity read [AGENTS.md](AGENTS.md) when they work in this repository. To use the skills in another project, copy the three folders to its `.agents/skills` (Codex and Antigravity) or `.claude/skills` (Claude Code).
 
-At most two reviews run at once, and each step has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts.
+At most two reviews run at once, and each step has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts, and the list of latest reviews in `/status` starts empty.
 
 **Anyone in the allow-list can publish reviews as the bot and spend your agents' quota.** Treat findings as suggestions: agents can be wrong or be misled by the pull request's own text.
 

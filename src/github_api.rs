@@ -32,6 +32,10 @@ impl GithubRest {
         })
     }
 
+    pub(crate) fn bot_login(&self) -> &str {
+        &self.bot_login
+    }
+
     pub(crate) fn request(
         &self,
         method: Method,

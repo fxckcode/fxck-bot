@@ -1,5 +1,7 @@
 pub mod acp;
+pub mod activity;
 pub mod anthropic;
+pub mod card;
 pub mod diff;
 pub mod discord;
 pub mod github_api;

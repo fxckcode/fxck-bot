@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use fxck_bot::{
     acp::AcpAgent,
+    activity::Activity,
     anthropic::AnthropicSummarizer,
     discord,
     github_api::GithubRest,
@@ -192,15 +193,24 @@ async fn main() -> Result<()> {
         async move { runner.run(shutdown).await }
     });
 
+    if discord_config.is_none() && agents.is_some() {
+        tracing::warn!("REVIEW_AGENTS is set but Discord is not, so nobody can ask for a review");
+    }
     let discord_task = discord_config.map(|config| {
-        let reviews = agents.map(|agents| {
-            Arc::new(ReviewService::new(tokens.clone(), api.clone(), agents)) as Arc<dyn Reviews>
-        });
-        let prs = Arc::new(GithubOpenPrs::new(tokens, api));
+        let activity = Activity::new();
+        let features = discord::Features {
+            reviews: agents.map(|agents| {
+                let (tokens, api) = (tokens.clone(), api.clone());
+                Arc::new(ReviewService::new(tokens, api, agents, activity.clone()))
+                    as Arc<dyn Reviews>
+            }),
+            prs: Arc::new(GithubOpenPrs::new(tokens, api)),
+            activity,
+        };
         let shutdown = stopped(stop_rx.clone());
         tokio::spawn(async move {
             // Pull request webhooks keep working without Discord.
-            if let Err(err) = discord::run(config, prs, reviews, shutdown).await {
+            if let Err(err) = discord::run(config, features, shutdown).await {
                 tracing::error!("Discord stopped, restart the bot to reconnect: {err:#}");
             }
         })

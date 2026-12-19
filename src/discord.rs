@@ -3,25 +3,34 @@
 use std::collections::HashSet;
 use std::env::VarError;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serenity::all::{
-    AutocompleteChoice, Client, CommandInteraction, CommandOptionType, Context,
-    CreateAllowedMentions, CreateAutocompleteResponse, CreateCommand, CreateCommandOption,
-    CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse,
-    EventHandler, GatewayIntents, GuildId, HttpError, Interaction, Ready, ResolvedValue,
+    AutocompleteChoice, ButtonStyle, Client, CommandInteraction, CommandOptionType,
+    ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
+    CreateAutocompleteResponse, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
+    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, HttpError, Interaction, Ready,
+    ResolvedValue,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::time::{Instant, timeout_at};
 
+use crate::activity::{Activity, Stage, unix_now};
+use crate::card::{Button, Card, Tone};
 use crate::open_prs;
 use crate::ports::{OpenPrSource, PortError, RepoPrs};
-use crate::review::{PrRef, Reviews};
+use crate::review::{PrRef, Reviews, failed_card, progress_card};
 
 const PRS: &str = "prs";
 const REVIEW: &str = "review";
-/// Suggestions are asked for on every keystroke, so GitHub is read at most this often.
-const SUGGESTIONS_TTL: Duration = Duration::from_secs(60);
+const STATUS: &str = "status";
+const REFRESH_STATUS: &str = "status:refresh";
+/// Suggestions and pages ask for PRs often, so GitHub is read at most this often for them.
+const PRS_TTL: Duration = Duration::from_secs(60);
+/// Discord lets a reply be edited for 15 minutes.
+const LIVE_FOR: Duration = Duration::from_secs(14 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Access {
@@ -78,18 +87,59 @@ fn log_text(err: serenity::Error) -> String {
     }
 }
 
-struct Handler {
-    access: Access,
-    prs: Arc<dyn OpenPrSource>,
-    reviews: Option<Arc<dyn Reviews>>,
-    suggestions: Mutex<Option<(Instant, Vec<RepoPrs>)>>,
+/// What the commands can do.
+pub struct Features {
+    pub prs: Arc<dyn OpenPrSource>,
+    /// `None` when no review agents are configured.
+    pub reviews: Option<Arc<dyn Reviews>>,
+    pub activity: Arc<Activity>,
 }
 
-async fn edit(ctx: &Context, command: &CommandInteraction, text: String) -> serenity::Result<()> {
-    let edit = EditInteractionResponse::new()
-        .content(text)
-        .allowed_mentions(CreateAllowedMentions::new());
-    command.edit_response(&ctx.http, edit).await.map(drop)
+struct Handler {
+    access: Access,
+    features: Features,
+    cached_prs: Mutex<Option<(Instant, Vec<RepoPrs>)>>,
+}
+
+/// Page number in a `prs:<button>:<page>` button ID, and whether to read GitHub again.
+fn prs_button(id: &str) -> Option<(usize, bool)> {
+    let (button, page) = id.strip_prefix("prs:")?.split_once(':')?;
+    Some((page.parse().ok()?, button == "refresh"))
+}
+
+fn message(card: Card) -> EditInteractionResponse {
+    let mut embed = CreateEmbed::new()
+        .color(card.tone.color())
+        .title(card.title)
+        .description(card.text);
+    if !card.footer.is_empty() {
+        embed = embed.footer(CreateEmbedFooter::new(card.footer));
+    }
+    let buttons: Vec<_> = card
+        .buttons
+        .into_iter()
+        .map(|button| match button {
+            Button::Link { label, url } => CreateButton::new_link(url).label(label),
+            Button::Press { label, id, enabled } => CreateButton::new(id)
+                .label(label)
+                .style(ButtonStyle::Secondary)
+                .disabled(!enabled),
+        })
+        .collect();
+    let rows = if buttons.is_empty() {
+        vec![]
+    } else {
+        vec![CreateActionRow::Buttons(buttons)]
+    };
+    EditInteractionResponse::new()
+        .embed(embed)
+        .components(rows)
+        .allowed_mentions(CreateAllowedMentions::new())
+}
+
+async fn edit(ctx: &Context, command: &CommandInteraction, card: Card) -> serenity::Result<()> {
+    let sent = command.edit_response(&ctx.http, message(card)).await;
+    sent.map(drop)
 }
 
 /// The text typed or chosen for a command option.
@@ -118,24 +168,73 @@ impl Handler {
             tracing::warn!(user, "discord command refused");
             return reply(ctx, command, "You are not allowed to use this bot.").await;
         }
-        match (command.data.name.as_str(), &self.reviews) {
-            (PRS, _) => self.list(ctx, command).await,
-            (REVIEW, Some(reviews)) => review(ctx, command, reviews.as_ref()).await,
+        match (command.data.name.as_str(), &self.features.reviews) {
+            (PRS, _) => {
+                // Discord wants an answer within 3 seconds; GitHub may take longer.
+                command.defer_ephemeral(&ctx.http).await?;
+                edit(ctx, command, self.prs_card(0, true).await).await
+            }
+            (STATUS, _) => self.follow_status(ctx, command).await,
+            (REVIEW, Some(reviews)) => self.review(ctx, command, reviews.as_ref()).await,
             _ => reply(ctx, command, "Unknown command.").await,
         }
     }
 
-    async fn list(&self, ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
-        // Discord wants an answer within 3 seconds; GitHub may take longer.
-        command.defer_ephemeral(&ctx.http).await?;
-        let text = match self.prs.open_prs().await {
-            Ok(repos) => open_prs::render(&repos),
+    /// A button of one of the bot's own cards.
+    async fn press(&self, ctx: &Context, press: &ComponentInteraction) -> serenity::Result<()> {
+        press.defer(&ctx.http).await?;
+        let guild = press.guild_id.map(|g| g.get());
+        if !self.access.allows(guild, press.user.id.get()) {
+            return Ok(());
+        }
+        let id = press.data.custom_id.as_str();
+        let card = match prs_button(id) {
+            Some((page, fresh)) => self.prs_card(page, fresh).await,
+            None if id == REFRESH_STATUS => self.status_card(),
+            None => return Ok(()),
+        };
+        let sent = press.edit_response(&ctx.http, message(card)).await;
+        sent.map(drop)
+    }
+
+    async fn prs_card(&self, page: usize, fresh: bool) -> Card {
+        match self.read_prs(fresh).await {
+            Ok(repos) => open_prs::card(&repos, page, &self.features.activity.snapshot()),
             Err(err) => {
                 tracing::error!(%err, "listing open pull requests failed");
-                "Could not read pull requests from GitHub. Check the bot logs.".into()
+                let text = "Could not read them from GitHub. Check the bot logs.";
+                let retry = format!("prs:refresh:{page}");
+                Card::new(Tone::Bad, "Open pull requests", text).press("Try again", retry, true)
             }
-        };
-        edit(ctx, command, text).await
+        }
+    }
+
+    fn status_card(&self) -> Card {
+        let agents = self.features.reviews.as_ref().map(|r| r.agents());
+        let card = self.features.activity.card(&agents.unwrap_or_default());
+        card.press("Refresh", REFRESH_STATUS.into(), true)
+    }
+
+    /// Shows the status and keeps it up to date while Discord allows it.
+    async fn follow_status(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+    ) -> serenity::Result<()> {
+        let until = Instant::now() + LIVE_FOR;
+        let mut changes = self.features.activity.watch();
+        command.defer_ephemeral(&ctx.http).await?;
+        loop {
+            changes.mark_unchanged();
+            let live = self
+                .status_card()
+                .footer("Updates by itself for 14 minutes");
+            edit(ctx, command, live).await?;
+            if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
+                break;
+            }
+        }
+        edit(ctx, command, self.status_card().footer("No longer live")).await
     }
 
     async fn suggest(&self, ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
@@ -144,7 +243,7 @@ impl Handler {
         if self.access.allows(guild, command.user.id.get())
             && let Some(typed) = command.data.autocomplete()
         {
-            match self.recent_prs().await {
+            match self.read_prs(false).await {
                 Ok(repos) => {
                     let choices = open_prs::suggest(&repos, typed.value)
                         .into_iter()
@@ -158,44 +257,61 @@ impl Handler {
         command.create_response(&ctx.http, response).await
     }
 
-    async fn recent_prs(&self) -> Result<Vec<RepoPrs>, PortError> {
+    async fn read_prs(&self, fresh: bool) -> Result<Vec<RepoPrs>, PortError> {
         // Held while reading, so quick keystrokes share one request.
-        let mut cached = self.suggestions.lock().await;
+        let mut cached = self.cached_prs.lock().await;
         if let Some((read_at, repos)) = &*cached
-            && read_at.elapsed() < SUGGESTIONS_TTL
+            && !fresh
+            && read_at.elapsed() < PRS_TTL
         {
             return Ok(repos.clone());
         }
-        let repos = self.prs.open_prs().await?;
+        let repos = self.features.prs.open_prs().await?;
         *cached = Some((Instant::now(), repos.clone()));
         Ok(repos)
     }
-}
 
-async fn review(
-    ctx: &Context,
-    command: &CommandInteraction,
-    reviews: &dyn Reviews,
-) -> serenity::Result<()> {
-    let agent = option(command, "agent");
-    let Some(pr) = PrRef::parse(option(command, "pr")) else {
-        let help = "Pick a suggested pull request, or paste its URL or `owner/repo#number`.";
-        return reply(ctx, command, help).await;
-    };
-    command.defer_ephemeral(&ctx.http).await?;
-    let progress = format!(
-        "**{agent}** is reviewing {}#{}. This can take a few minutes.",
-        pr.repo, pr.number
-    );
-    edit(ctx, command, progress).await?;
-    let text = match reviews.review(agent, &pr).await {
-        Ok(done) => done.render(agent, &pr),
-        Err(err) => {
-            tracing::error!(?err, agent, repo = pr.repo, pr = pr.number, "review failed");
-            err.to_string()
-        }
-    };
-    edit(ctx, command, text).await
+    /// Edits one message as the review advances.
+    async fn review(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        reviews: &dyn Reviews,
+    ) -> serenity::Result<()> {
+        let agent = option(command, "agent");
+        let Some(pr) = PrRef::parse(option(command, "pr")) else {
+            let help = "Pick a suggested pull request, or paste its URL or `owner/repo#number`.";
+            return reply(ctx, command, help).await;
+        };
+        command.defer_ephemeral(&ctx.http).await?;
+        let started = unix_now();
+        let (stages, mut stage) = watch::channel(Stage::Reading);
+        let work = reviews.review(agent, &pr, &stages);
+        tokio::pin!(work);
+        let result = loop {
+            let card = progress_card(agent, &pr, *stage.borrow_and_update(), started);
+            // The review goes on even if its message was dismissed.
+            if let Err(err) = edit(ctx, command, card).await {
+                tracing::warn!(err = log_text(err), "showing review progress failed");
+            }
+            tokio::select! {
+                result = &mut work => break result,
+                Ok(()) = stage.changed() => {}
+            }
+        };
+        let card = match result {
+            Ok(done) => {
+                // The next list shows this review.
+                *self.cached_prs.lock().await = None;
+                done.card(agent, &pr, unix_now() - started)
+            }
+            Err(err) => {
+                tracing::error!(?err, agent, repo = pr.repo, pr = pr.number, "review failed");
+                failed_card(&pr, &err)
+            }
+        };
+        edit(ctx, command, card).await
+    }
 }
 
 #[serenity::async_trait]
@@ -203,9 +319,10 @@ impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         tracing::info!(bot = %ready.user.name, "connected to Discord");
         let mut commands = vec![
-            CreateCommand::new(PRS).description("List open pull requests in your repositories"),
+            CreateCommand::new(PRS).description("List open pull requests and their review status"),
+            CreateCommand::new(STATUS).description("Show what the bot is doing, live"),
         ];
-        if let Some(reviews) = &self.reviews {
+        if let Some(reviews) = &self.features.reviews {
             let text = CommandOptionType::String;
             let pr = CreateCommandOption::new(text, "pr", "Pick one, or paste its URL")
                 .required(true)
@@ -232,6 +349,7 @@ impl EventHandler for Handler {
         let result = match interaction {
             Interaction::Command(command) => self.run(&ctx, &command).await,
             Interaction::Autocomplete(command) => self.suggest(&ctx, &command).await,
+            Interaction::Component(press) => self.press(&ctx, &press).await,
             _ => Ok(()),
         };
         if let Err(err) = result {
@@ -243,17 +361,15 @@ impl EventHandler for Handler {
 /// Runs until `shutdown` completes. Serenity reconnects by itself once connected.
 pub async fn run(
     config: Config,
-    prs: Arc<dyn OpenPrSource>,
-    reviews: Option<Arc<dyn Reviews>>,
+    features: Features,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     // Slash commands need no gateway intents.
     let mut client = Client::builder(&config.token, GatewayIntents::empty())
         .event_handler(Handler {
             access: config.access,
-            prs,
-            reviews,
-            suggestions: Mutex::new(None),
+            features,
+            cached_prs: Mutex::new(None),
         })
         .await
         .context("creating the Discord client")?;
@@ -318,5 +434,14 @@ mod tests {
         assert!(!access.allows(Some(10), 3), "unlisted user");
         assert!(!access.allows(Some(11), 1), "another server");
         assert!(!access.allows(None, 1), "direct message");
+    }
+
+    #[test]
+    fn button_ids_carry_the_page() {
+        assert_eq!(prs_button("prs:next:2"), Some((2, false)));
+        assert_eq!(prs_button("prs:refresh:0"), Some((0, true)));
+        for other in ["prs:next:x", "prs:", "status:refresh", ""] {
+            assert_eq!(prs_button(other), None, "{other}");
+        }
     }
 }

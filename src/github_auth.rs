@@ -212,12 +212,51 @@ async fn list_installations(
     Ok(ids)
 }
 
+/// `repo` must already be validated: it goes into the URL path.
+async fn find_installation(
+    http: &reqwest::Client,
+    api_base: &str,
+    jwt: &str,
+    repo: &str,
+) -> Result<Option<i64>, AuthError> {
+    let res = http
+        .get(format!("{api_base}/repos/{repo}/installation"))
+        .bearer_auth(jwt)
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", "2022-11-28")
+        .header("user-agent", "fxck-bot")
+        .send()
+        .await
+        .map_err(|e| AuthError::Http(e.to_string()))?;
+    let status = res.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(AuthError::Http(format!("installation returned {status}")));
+    }
+    let found: Installation = res
+        .json()
+        .await
+        .map_err(|e| AuthError::Http(e.to_string()))?;
+    Ok(found.suspended_at.is_none().then_some(found.id))
+}
+
 #[async_trait]
 impl crate::ports::Installations for TokenCache<GithubAppSource> {
     async fn installation_ids(&self) -> Result<Vec<i64>, crate::ports::PortError> {
         let fail = |e: AuthError| crate::ports::PortError(e.to_string());
         let jwt = self.source.app_jwt().map_err(fail)?;
         list_installations(&self.source.http, &self.source.api_base, &jwt)
+            .await
+            .map_err(fail)
+    }
+
+    async fn installation_for(&self, repo: &str) -> Result<Option<i64>, crate::ports::PortError> {
+        crate::github_api::check_repo(repo)?;
+        let fail = |e: AuthError| crate::ports::PortError(e.to_string());
+        let jwt = self.source.app_jwt().map_err(fail)?;
+        find_installation(&self.source.http, &self.source.api_base, &jwt, repo)
             .await
             .map_err(fail)
     }
@@ -337,6 +376,30 @@ mod tests {
             log.lock().unwrap()[0].headers["authorization"],
             "Bearer jwt"
         );
+    }
+
+    #[tokio::test]
+    async fn finds_the_installation_of_a_repository() {
+        use axum::http::StatusCode;
+        let (base, _) = crate::testutil::mock(|r| match r.path_and_query.as_str() {
+            "/repos/o/active/installation" => (StatusCode::OK, r#"{"id": 7}"#.into()),
+            "/repos/o/suspended/installation" => (
+                StatusCode::OK,
+                r#"{"id": 8, "suspended_at": "2026-01-01T00:00:00Z"}"#.into(),
+            ),
+            "/repos/o/none/installation" => (StatusCode::NOT_FOUND, "{}".into()),
+            _ => (StatusCode::BAD_GATEWAY, "{}".into()),
+        })
+        .await;
+        for (repo, expected) in [
+            ("o/active", Some(Some(7))),
+            ("o/suspended", Some(None)),
+            ("o/none", Some(None)),
+            ("o/broken", None),
+        ] {
+            let found = find_installation(&reqwest::Client::new(), &base, "jwt", repo).await;
+            assert_eq!(found.ok(), expected, "{repo}");
+        }
     }
 
     #[test]

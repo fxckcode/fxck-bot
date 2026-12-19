@@ -154,7 +154,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use crate::acp::AcpSummarizer;
+    use crate::acp::AcpAgent;
     use crate::memory::InMemoryQueue;
     use crate::ports::JobQueue;
     use crate::runner::{Runner, default_backoff};
@@ -345,7 +345,7 @@ mod tests {
         Worker {
             tokens: Arc::new(FakeTokens),
             api,
-            summarizer: Arc::new(AcpSummarizer::new(
+            summarizer: Arc::new(AcpAgent::new(
                 "python3".into(),
                 vec![
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),

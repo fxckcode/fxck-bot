@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use fxck_bot::{
-    acp::AcpSummarizer,
+    acp::AcpAgent,
     anthropic::AnthropicSummarizer,
     discord,
     github_api::GithubRest,
@@ -88,7 +88,7 @@ fn review_summarizer(
         )?)),
         Some("acp") => {
             let (command, args) = acp_launch(&env)?;
-            Ok(Arc::new(AcpSummarizer::new(command, args)))
+            Ok(Arc::new(AcpAgent::new(command, args)))
         }
         Some(_) => anyhow::bail!("REVIEW_BACKEND must be api or acp"),
     }

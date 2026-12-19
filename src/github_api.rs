@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::Deserialize;
 
-use crate::ports::{PortError, PrApi};
+use crate::ports::{NewReview, PortError, PrApi, PrDetails, ReviewApi};
 
 /// Comment pages scanned for the bot comment (100 per page). Hitting this is an error, never a guess.
 const MAX_COMMENT_PAGES: u32 = 30;
@@ -83,7 +83,7 @@ fn valid_repo(repo: &str) -> bool {
     matches!(repo.split_once('/'), Some((o, n)) if ok(o) && ok(n))
 }
 
-fn check_repo(repo: &str) -> Result<(), PortError> {
+pub(crate) fn check_repo(repo: &str) -> Result<(), PortError> {
     if valid_repo(repo) {
         Ok(())
     } else {
@@ -226,9 +226,150 @@ impl PrApi for GithubRest {
     }
 }
 
+#[derive(Deserialize)]
+struct Pull {
+    title: String,
+    body: Option<String>,
+    head: Head,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct CreatedReview {
+    html_url: String,
+}
+
+#[async_trait]
+impl ReviewApi for GithubRest {
+    async fn details(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<PrDetails>, PortError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/pulls/{number}");
+        let res = self
+            .request(Method::GET, &path, token, JSON)
+            .send()
+            .await
+            .map_err(|e| PortError(format!("github request failed: {}", e.without_url())))?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            return Err(PortError(format!("github returned {}", res.status())));
+        }
+        let pull: Pull = res
+            .json()
+            .await
+            .map_err(|_| PortError("github pull request not understood".into()))?;
+        Ok(Some(PrDetails {
+            title: pull.title,
+            body: pull.body.unwrap_or_default(),
+            head_sha: pull.head.sha,
+        }))
+    }
+
+    async fn review_diff(&self, token: &str, repo: &str, number: u64) -> Result<String, PortError> {
+        self.diff(token, repo, number).await
+    }
+
+    async fn submit_review(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        review: &NewReview,
+    ) -> Result<String, PortError> {
+        check_repo(repo)?;
+        let comments: Vec<_> = review
+            .comments
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "path": c.path, "line": c.line, "side": "RIGHT", "body": c.body
+                })
+            })
+            .collect();
+        let path = format!("/repos/{repo}/pulls/{number}/reviews");
+        let rb = self
+            .request(Method::POST, &path, token, JSON)
+            .json(&serde_json::json!({
+                "commit_id": review.commit,
+                "event": "COMMENT",
+                "body": review.body,
+                "comments": comments,
+            }));
+        let created: CreatedReview = Self::send(rb)
+            .await?
+            .json()
+            .await
+            .map_err(|_| PortError("github review not understood".into()))?;
+        Ok(created.html_url)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::LineComment;
+
+    #[tokio::test]
+    async fn details_are_none_for_a_missing_pr_and_an_error_otherwise() {
+        let (base, _) = mock(|r| match r.path_and_query.as_str() {
+            "/repos/o/r/pulls/1" => (
+                StatusCode::OK,
+                r#"{"title": "T", "body": null, "head": {"sha": "abc"}}"#.into(),
+            ),
+            "/repos/o/r/pulls/2" => (StatusCode::NOT_FOUND, "{}".into()),
+            _ => (StatusCode::FORBIDDEN, "{}".into()),
+        })
+        .await;
+        let api = api(&base);
+        let expected = PrDetails {
+            title: "T".into(),
+            body: String::new(),
+            head_sha: "abc".into(),
+        };
+        assert_eq!(api.details("t", "o/r", 1).await.unwrap(), Some(expected));
+        assert_eq!(api.details("t", "o/r", 2).await.unwrap(), None);
+        assert!(api.details("t", "o/r", 3).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_review_only_comments_and_is_pinned_to_the_commit() {
+        let (base, log) =
+            mock(|_| (StatusCode::OK, r#"{"html_url": "https://x/review"}"#.into())).await;
+        let review = NewReview {
+            commit: "abc".into(),
+            body: "B".into(),
+            comments: vec![LineComment {
+                path: "src/a.rs".into(),
+                line: 3,
+                body: "C".into(),
+            }],
+        };
+        let url = api(&base)
+            .submit_review("t", "o/r", 7, &review)
+            .await
+            .unwrap();
+        assert_eq!(url, "https://x/review");
+        let r = log.lock().unwrap()[0].clone();
+        assert_eq!(
+            (r.method.as_str(), r.path_and_query.as_str()),
+            ("POST", "/repos/o/r/pulls/7/reviews")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r.body).unwrap(),
+            serde_json::json!({"commit_id": "abc", "event": "COMMENT", "body": "B",
+                "comments": [{"path": "src/a.rs", "line": 3, "side": "RIGHT", "body": "C"}]})
+        );
+    }
     use crate::testutil::mock;
     use axum::http::StatusCode;
 

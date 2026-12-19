@@ -10,15 +10,17 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::github_api::{GithubRest, JSON, PER_PAGE};
 use crate::ports::{
-    CiState, InstallationTokens, Installations, OpenPr, OpenPrSource, PortError, RepoPrs,
+    CiState, InstallationTokens, Installations, LastReview, OpenPr, OpenPrSource, PortError,
+    RepoPrs,
 };
 
 /// Repositories asked for in one GraphQL call.
 const REPOS_PER_QUERY: usize = 50;
 
-const QUERY: &str = "query($ids:[ID!]!){nodes(ids:$ids){... on Repository{nameWithOwner \
+const QUERY: &str = "query($ids:[ID!]!,$bot:String!){nodes(ids:$ids){... on Repository{nameWithOwner \
     pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:ASC}){totalCount \
-    nodes{number title url isDraft createdAt author{login} statusCheckRollup{state}}}}}}";
+    nodes{number title url isDraft createdAt author{login} statusCheckRollup{state} \
+    headRefOid reviews(last:1,author:$bot){nodes{url submittedAt commit{oid}}}}}}}}";
 
 pub struct GithubOpenPrs<A> {
     app: Arc<A>,
@@ -50,7 +52,7 @@ impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
     }
 
     async fn query(&self, token: &str, ids: &[String]) -> Result<Vec<RepoPrs>, PortError> {
-        let body = json!({"query": QUERY, "variables": {"ids": ids}});
+        let body = json!({"query": QUERY, "variables": {"ids": ids, "bot": self.api.bot_login()}});
         let reply: GraphqlReply = GithubRest::send(self.api.graphql(token, &body))
             .await?
             .json()
@@ -138,6 +140,26 @@ struct PullRequest {
     created_at: String,
     author: Option<Author>,
     status_check_rollup: Option<Rollup>,
+    head_ref_oid: String,
+    reviews: ReviewNodes,
+}
+
+#[derive(Deserialize)]
+struct ReviewNodes {
+    nodes: Vec<ReviewNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewNode {
+    url: String,
+    submitted_at: Option<String>,
+    commit: Option<Commit>,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -160,9 +182,23 @@ fn repo_prs(repo: Repository) -> Result<RepoPrs, PortError> {
 }
 
 fn open_pr(pr: PullRequest) -> Result<OpenPr, PortError> {
-    let created_at = OffsetDateTime::parse(&pr.created_at, &Rfc3339)
-        .map_err(|_| PortError("github date not understood".into()))?
-        .unix_timestamp();
+    let unix = |date: &str| {
+        OffsetDateTime::parse(date, &Rfc3339)
+            .map(OffsetDateTime::unix_timestamp)
+            .map_err(|_| PortError("github date not understood".into()))
+    };
+    let last_review = match pr.reviews.nodes.into_iter().next_back() {
+        Some(ReviewNode {
+            url,
+            submitted_at: Some(at),
+            commit,
+        }) => Some(LastReview {
+            url,
+            at: unix(&at)?,
+            current: commit.is_some_and(|c| c.oid == pr.head_ref_oid),
+        }),
+        _ => None,
+    };
     Ok(OpenPr {
         number: pr.number,
         title: pr.title,
@@ -170,7 +206,8 @@ fn open_pr(pr: PullRequest) -> Result<OpenPr, PortError> {
         // GitHub shows deleted accounts as "ghost".
         author: pr.author.map_or_else(|| "ghost".into(), |a| a.login),
         draft: pr.is_draft,
-        created_at,
+        created_at: unix(&pr.created_at)?,
+        last_review,
         ci: match pr.status_check_rollup.as_ref().map(|r| r.state.as_str()) {
             Some("SUCCESS") => CiState::Passing,
             Some("FAILURE" | "ERROR") => CiState::Failing,
@@ -208,7 +245,8 @@ mod tests {
     fn pr(number: u64, rollup: serde_json::Value) -> serde_json::Value {
         json!({"number": number, "title": "t", "url": format!("https://x/{number}"),
             "isDraft": number == 2, "createdAt": "1970-01-02T00:00:00Z",
-            "author": {"login": "ana"}, "statusCheckRollup": rollup})
+            "author": {"login": "ana"}, "statusCheckRollup": rollup,
+            "headRefOid": "new", "reviews": {"nodes": []}})
     }
 
     fn repo(name: &str, prs: Vec<serde_json::Value>) -> serde_json::Value {
@@ -269,6 +307,7 @@ mod tests {
                 draft: true,
                 created_at: 86_400,
                 ci: CiState::Failing,
+                last_review: None,
             }
         );
         let got: Vec<_> = out[0].prs.iter().map(|p| p.ci).collect();
@@ -335,6 +374,39 @@ mod tests {
 
         let (out, _) = run(vec![1], one_repo(reply(json!(["nodes", 0])))).await;
         assert_eq!(out.unwrap_err().to_string(), "github graphql query failed");
+    }
+
+    #[tokio::test]
+    async fn tells_whether_the_bot_review_covers_the_latest_commit() {
+        let reviewed = |oid: &str| {
+            let mut p = pr(1, json!(null));
+            p["reviews"] = json!({"nodes": [{"url": "https://x/review",
+                "submittedAt": "1970-01-02T00:00:00Z", "commit": {"oid": oid}}]});
+            p
+        };
+        let prs = vec![reviewed("new"), reviewed("old"), pr(3, json!(null))];
+        let data = json!({"data": {"nodes": [repo("o/r", prs)]}});
+        let (out, log) = run(vec![1], one_repo(data)).await;
+        let expected = |current| LastReview {
+            url: "https://x/review".into(),
+            at: 86_400,
+            current,
+        };
+        let got = out
+            .unwrap()
+            .remove(0)
+            .prs
+            .into_iter()
+            .map(|p| p.last_review);
+        assert_eq!(
+            got.collect::<Vec<_>>(),
+            [Some(expected(true)), Some(expected(false)), None]
+        );
+        let asked = &log.lock().unwrap()[1].body;
+        assert!(
+            asked.contains(r#""bot":"b[bot]""#),
+            "only this bot's reviews"
+        );
     }
 
     #[tokio::test]

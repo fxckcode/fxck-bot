@@ -1,5 +1,6 @@
 //! The `/review` capability: one agent reviews a pull request and the findings go to GitHub.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -7,8 +8,10 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
+use crate::activity::{Activity, Stage};
+use crate::card::{Card, Tone};
 use crate::diff::{NumberedDiff, Place};
 use crate::github_api::check_repo;
 use crate::open_prs::plain;
@@ -19,8 +22,8 @@ use crate::prompt::build_user_prompt;
 use crate::worker::{MAX_DIFF_CHARS, truncate_diff};
 
 const MAX_CONCURRENT_REVIEWS: usize = 2;
-/// Findings repeated in the chat reply; the rest are one click away.
-const CHAT_FINDINGS: usize = 5;
+/// Findings repeated in the chat; the rest are one click away.
+const CHAT_FINDINGS: usize = 8;
 /// Discord allows 25 choices per option.
 const MAX_AGENTS: usize = 25;
 
@@ -361,20 +364,32 @@ pub struct Reviewed {
     discarded: usize,
 }
 
+fn took(seconds: i64) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
 impl Reviewed {
-    /// The chat reply, always within Discord's 2000 characters.
-    pub fn render(&self, agent: &str, pr: &PrRef) -> String {
-        let mut out = format!(
-            "**{agent}** reviewed [{}#{}](<{}>): {}",
-            pr.repo,
-            pr.number,
-            self.url,
-            counts(&self.findings)
-        );
+    pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64) -> Card {
+        let worst = self.findings.iter().map(|f| f.severity).min();
+        let tone = match worst {
+            Some(Severity::Critical) => Tone::Bad,
+            Some(Severity::Major) => Tone::Warning,
+            Some(Severity::Minor) => Tone::Notice,
+            None => Tone::Good,
+        };
+        let mut text = format!("**{agent}** finished: {}\n\n", counts(&self.findings));
         for f in self.findings.iter().take(CHAT_FINDINGS) {
-            let _ = write!(
-                out,
-                "\n- {} · {} · {}",
+            let mark = match f.severity {
+                Severity::Critical => "🔴",
+                Severity::Major => "🟠",
+                Severity::Minor => "🟡",
+            };
+            let _ = writeln!(
+                text,
+                "{mark} **{}** · {}\n-# {}",
                 f.severity.name(),
                 plain(&f.title),
                 plain(&f.location())
@@ -382,13 +397,54 @@ impl Reviewed {
         }
         if self.findings.len() > CHAT_FINDINGS {
             let more = self.findings.len() - CHAT_FINDINGS;
-            let _ = write!(out, "\n…and {more} more in the review.");
+            let _ = writeln!(text, "…and {more} more in the review");
         }
+        let mut footer = format!("Took {}", took(seconds));
         if self.discarded > 0 {
-            let _ = write!(out, "\nDiscarded without proof: {}.", self.discarded);
+            let _ = write!(footer, " · {} discarded without proof", self.discarded);
         }
-        out
+        Card::new(tone, format!("Review of {}#{}", pr.repo, pr.number), text)
+            .footer(footer)
+            .link("Open the review", &self.url)
     }
+}
+
+/// A checklist of the steps, redrawn as the review advances.
+pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card {
+    let check = match stage {
+        Stage::Checking(_) => stage.doing(),
+        _ => "trying to refute the findings".into(),
+    };
+    let steps = [
+        (0, Stage::Reading.doing()),
+        (1, Stage::Reviewing.doing()),
+        (2, check),
+        (3, Stage::Publishing.doing()),
+    ];
+    let now = match stage {
+        Stage::Reading => 0,
+        Stage::Reviewing => 1,
+        Stage::Checking(_) => 2,
+        Stage::Publishing => 3,
+    };
+    let mut text = format!("**{agent}** started <t:{since}:R>\n\n");
+    for (step, doing) in steps {
+        let mut letters = doing.chars();
+        let first = letters.next().map(|c| c.to_ascii_uppercase());
+        let name: String = first.into_iter().chain(letters).collect();
+        let _ = match step.cmp(&now) {
+            Ordering::Less => writeln!(text, "✅ {name}"),
+            Ordering::Equal => writeln!(text, "⏳ **{name}**"),
+            Ordering::Greater => writeln!(text, "▫️ {name}"),
+        };
+    }
+    let title = format!("Reviewing {}#{}", pr.repo, pr.number);
+    Card::new(Tone::Info, title, text).footer("This can take a few minutes")
+}
+
+pub fn failed_card(pr: &PrRef, err: &ReviewError) -> Card {
+    let title = format!("Could not review {}#{}", pr.repo, pr.number);
+    Card::new(Tone::Bad, title, err.to_string())
 }
 
 /// Name and command line of each agent, from a JSON object.
@@ -417,7 +473,13 @@ pub fn parse_agents(json: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>>
 #[async_trait]
 pub trait Reviews: Send + Sync {
     fn agents(&self) -> Vec<String>;
-    async fn review(&self, agent: &str, pr: &PrRef) -> Result<Reviewed, ReviewError>;
+    /// Reports each step through `stages`.
+    async fn review(
+        &self,
+        agent: &str,
+        pr: &PrRef,
+        stages: &watch::Sender<Stage>,
+    ) -> Result<Reviewed, ReviewError>;
 }
 
 pub struct ReviewService<A> {
@@ -425,6 +487,7 @@ pub struct ReviewService<A> {
     api: Arc<dyn ReviewApi>,
     agents: BTreeMap<String, Arc<dyn Agent>>,
     slots: Semaphore,
+    activity: Arc<Activity>,
 }
 
 impl<A: Installations + InstallationTokens> ReviewService<A> {
@@ -432,25 +495,24 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
         app: Arc<A>,
         api: Arc<dyn ReviewApi>,
         agents: BTreeMap<String, Arc<dyn Agent>>,
+        activity: Arc<Activity>,
     ) -> Self {
         Self {
             app,
             api,
             agents,
             slots: Semaphore::new(MAX_CONCURRENT_REVIEWS),
+            activity,
         }
     }
-}
 
-#[async_trait]
-impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
-    fn agents(&self) -> Vec<String> {
-        self.agents.keys().cloned().collect()
-    }
-
-    async fn review(&self, agent: &str, pr: &PrRef) -> Result<Reviewed, ReviewError> {
-        let model = self.agents.get(agent).ok_or(ReviewError::UnknownAgent)?;
-        let _slot = self.slots.try_acquire().map_err(|_| ReviewError::Busy)?;
+    async fn run(
+        &self,
+        agent: &str,
+        model: &dyn Agent,
+        pr: &PrRef,
+        stage: &(dyn Fn(Stage) + Sync),
+    ) -> Result<Reviewed, ReviewError> {
         let (repo, number) = (&pr.repo, pr.number);
         let installation = self
             .app
@@ -478,6 +540,7 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
             guide(REVIEW_SKILL),
             guide(PROVE_SKILL)
         );
+        stage(Stage::Reviewing);
         let text = model
             .ask(&instructions, &data)
             .await
@@ -492,6 +555,7 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
                 guide(VERIFY_SKILL),
                 guide(PROVE_SKILL)
             );
+            stage(Stage::Checking(reply.findings.len()));
             let check = model
                 .ask(&instructions, &verification_data(&data, &reply.findings))
                 .await;
@@ -517,6 +581,7 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
             },
             &reply,
         );
+        stage(Stage::Publishing);
         // The agent may take minutes: the token comes from the cache, refreshed if needed.
         let token = self.app.token(installation).await?;
         let url = self
@@ -528,6 +593,34 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
             findings: reply.findings,
             discarded,
         })
+    }
+}
+
+#[async_trait]
+impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
+    fn agents(&self) -> Vec<String> {
+        self.agents.keys().cloned().collect()
+    }
+
+    async fn review(
+        &self,
+        agent: &str,
+        pr: &PrRef,
+        stages: &watch::Sender<Stage>,
+    ) -> Result<Reviewed, ReviewError> {
+        let model = self.agents.get(agent).ok_or(ReviewError::UnknownAgent)?;
+        let _slot = self.slots.try_acquire().map_err(|_| ReviewError::Busy)?;
+        let job = self.activity.start(agent, pr);
+        let stage = |stage| {
+            job.stage(stage);
+            stages.send_replace(stage);
+        };
+        let result = self.run(agent, model.as_ref(), pr, &stage).await;
+        job.finish(match &result {
+            Ok(done) => Ok((counts(&done.findings), done.url.clone())),
+            Err(err) => Err(err.to_string()),
+        });
+        result
     }
 }
 
@@ -779,30 +872,45 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_reply_links_the_review_and_shows_the_worst_findings() {
+    fn the_result_card_shows_the_worst_findings_and_links_the_review() {
         let mut done = Reviewed {
             url: "https://x/review".into(),
             findings: vec![finding(Severity::Critical, "Bad *thing*")],
-            discarded: 0,
+            discarded: 2,
         };
+        let card = done.card("codex", &pr(), 75);
         assert_eq!(
-            done.render("codex", &pr()),
-            "**codex** reviewed [o/r#2](<https://x/review>): 1 critical\n\
-             - critical · Bad \\*thing\\* · a.rs\\:1"
+            (card.tone, card.title.as_str()),
+            (Tone::Bad, "Review of o/r#2")
         );
-        let stars = "*".repeat(300);
-        let long = Finding {
-            path: stars.clone(),
-            ..finding(Severity::Minor, &stars)
-        };
-        done.findings = vec![long; 20];
-        done.discarded = 3;
-        let text = done.render("codex", &pr());
-        assert!(text.ends_with("\n…and 15 more in the review.\nDiscarded without proof: 3."));
-        assert!(text.chars().count() < 2_000);
+        assert_eq!(
+            card.text,
+            "**codex** finished: 1 critical\n\n🔴 **critical** · Bad \\*thing\\*\n-# a.rs\\:1\n"
+        );
+        assert_eq!(card.footer, "Took 1 min 15 s · 2 discarded without proof");
+        assert_eq!(card.buttons.len(), 1);
+
+        done.findings = vec![finding(Severity::Minor, "t"); 10];
+        let card = done.card("codex", &pr(), 5);
+        assert_eq!(card.tone, Tone::Notice);
+        assert!(card.text.ends_with("\n…and 2 more in the review\n"));
+
         done.findings.clear();
         done.discarded = 0;
-        assert!(done.render("codex", &pr()).ends_with(": no problems found"));
+        let card = done.card("codex", &pr(), 5);
+        assert_eq!((card.tone, card.footer.as_str()), (Tone::Good, "Took 5 s"));
+        assert!(card.text.contains("no problems found"));
+    }
+
+    #[test]
+    fn the_progress_card_marks_done_current_and_next_steps() {
+        let text = |stage| progress_card("agy", &pr(), stage, 9).text;
+        assert_eq!(
+            text(Stage::Checking(3)),
+            "**agy** started <t:9:R>\n\n✅ Reading the pull request\n✅ Looking for problems\n\
+             ⏳ **Trying to refute 3 findings**\n▫️ Publishing on GitHub\n"
+        );
+        assert!(text(Stage::Reading).contains("⏳ **Reading the pull request**\n▫️ Looking"));
     }
 
     // ---- Service ----
@@ -904,7 +1012,44 @@ mod tests {
         let agent: Arc<dyn Agent> = Arc::new(FakeAgent(reply, check));
         let agents = BTreeMap::from([("codex".to_owned(), agent)]);
         let app = Arc::new(FakeApp(installation));
-        (ReviewService::new(app, api.clone(), agents), api)
+        (
+            ReviewService::new(app, api.clone(), agents, Activity::new()),
+            api,
+        )
+    }
+
+    async fn review(
+        service: &ReviewService<FakeApp>,
+        agent: &str,
+    ) -> Result<Reviewed, ReviewError> {
+        let stages = watch::Sender::new(Stage::Reading);
+        service.review(agent, &pr(), &stages).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_each_step_and_records_the_result() {
+        let (service, _) = service(Some(5), with_diff(), REPLY, CONFIRMED);
+        let stages = watch::Sender::new(Stage::Reading);
+        let mut changes = stages.subscribe();
+        let mut seen = Vec::new();
+        let pr = pr();
+        let work = service.review("codex", &pr, &stages);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = changes.changed() => {
+                    let stage = *changes.borrow_and_update();
+                    assert_eq!(service.activity.snapshot().running[0].stage, stage);
+                    seen.push(stage);
+                }
+                done = &mut work => break done.map(drop).unwrap(),
+            }
+        }
+        // Publishing is too quick here to be seen apart from the end.
+        assert_eq!(seen, [Stage::Reviewing, Stage::Checking(1)]);
+        let state = service.activity.snapshot();
+        assert_eq!((state.running.len(), state.finished.len()), (0, 1));
     }
 
     fn with_diff() -> FakeApi {
@@ -923,7 +1068,7 @@ mod tests {
             (Ok("hi"), 1, "S"),
         ] {
             let (service, api) = service(Some(5), with_diff(), REPLY, check);
-            let done = service.review("codex", &pr()).await.unwrap();
+            let done = review(&service, "codex").await.unwrap();
             assert_eq!(done.url, "https://x/review");
             assert_eq!((done.findings.len(), done.discarded), (kept, 2 - kept));
             let sent = api.sent.lock().unwrap();
@@ -940,7 +1085,7 @@ mod tests {
         let invented = Ok(r#"{"summary": "Unsafe: SQL injection", "findings": [
             {"path": "a.rs", "evidence": "execute(sql)", "severity": "critical", "title": "I", "failure": "F", "fix": "X"}]}"#);
         let (service, api) = service(Some(5), with_diff(), invented, Err("must not be asked"));
-        let done = service.review("codex", &pr()).await.unwrap();
+        let done = review(&service, "codex").await.unwrap();
         assert_eq!((done.findings.len(), done.discarded), (0, 1));
         let body = &api.sent.lock().unwrap()[0].body;
         assert!(body.contains("no problems found") && !body.contains("SQL injection"));
@@ -980,7 +1125,7 @@ mod tests {
         ];
         for (installation, api, reply, agent, expected) in cases {
             let (service, api) = service(installation, api, reply, CONFIRMED);
-            let err = service.review(agent, &pr()).await.unwrap_err().to_string();
+            let err = review(&service, agent).await.unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
             assert!(api.sent.lock().unwrap().is_empty());
         }
@@ -989,8 +1134,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_third_review_at_once_is_refused() {
         let (service, api) = service(Some(5), with_diff(), REPLY, CONFIRMED);
-        let pr = pr();
-        let run = || service.review("codex", &pr);
+        let run = || review(&service, "codex");
         let (a, b, c) = tokio::join!(run(), run(), run());
         assert!(a.is_ok() && b.is_ok());
         assert!(matches!(c, Err(ReviewError::Busy)));

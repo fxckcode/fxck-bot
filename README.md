@@ -4,11 +4,11 @@
 
 # fxck-bot
 
-`fxck-bot` is a self-hosted Rust bot that summarizes and labels GitHub pull requests, and can list your open ones from Discord. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
+`fxck-bot` is a self-hosted Rust bot that summarizes and labels GitHub pull requests, and lists and reviews them from Discord. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
 
 ## How it works
 
-The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no comment triggers. Editing only the PR title or body does not trigger a run.
+The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no comment triggers. `/prs` and `/review` run from [Discord](#connect-discord-optional). Editing only the PR title or body does not trigger a run.
 
 The bot posts or updates a single `## Summary` comment and applies any matching labels from its allow-list: `bug`, `feature`, `docs`, `refactor`, `tests`, `chore`, and `dependencies`. A successful run can apply no labels.
 
@@ -64,6 +64,7 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `DISCORD_TOKEN` | No | Discord bot token. Unset, Discord is off |
 | `DISCORD_GUILD_ID` | With Discord | ID of the only server where commands work |
 | `DISCORD_ALLOWED_USER_IDS` | With Discord | Comma-separated IDs of the users who may use commands |
+| `REVIEW_AGENTS` | No | JSON object with the agents offered by `/review` in Discord. See [Review from Discord](#review-from-discord) |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
 
 ### Use a local agent over ACP
@@ -96,6 +97,22 @@ ACP attempts time out after three minutes. If a prompt is in flight, the bot sen
 **Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.
 
 A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
+
+#### Review from Discord
+
+`/review` sends the title, description, and diff of one pull request to the agent you choose, then publishes its findings as a GitHub review with comments on the changed lines. It only comments: it never approves or requests changes. The `pr` option suggests open pull requests and also accepts a URL or `owner/repo#number`.
+
+Set `REVIEW_AGENTS` to a JSON object with a name and an ACP command for each agent:
+
+```sh
+REVIEW_AGENTS={"claude":["claude-agent-acp"],"codex":["codex-acp"],"agy":["agy","acp","--process-per-session"]}
+```
+
+Install each agent and sign in first, and follow the isolation advice in [Use a local agent over ACP](#use-a-local-agent-over-acp). These agents are independent of `REVIEW_BACKEND`, which is only used for automatic summaries. On Windows, npm installs commands as scripts that cannot be started directly: use `["node", "C:/path/to/the/package/dist/index.js"]`.
+
+At most two reviews run at once, and each one has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts.
+
+**Anyone in the allow-list can publish reviews as the bot and spend your agents' quota.** Treat findings as suggestions: agents can be wrong or be misled by the pull request's own text.
 
 ## Start the services and connect the webhook
 

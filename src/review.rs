@@ -227,7 +227,7 @@ pub enum ReviewError {
     UnknownAgent,
     #[error("Two reviews are already running. Try again in a few minutes.")]
     Busy,
-    #[error("The GitHub App is not installed on that repository.")]
+    #[error("The GitHub App is not installed on that repository. Install it there first.")]
     NotInstalled,
     #[error("That pull request does not exist.")]
     NotFound,

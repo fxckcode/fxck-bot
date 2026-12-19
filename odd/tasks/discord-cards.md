@@ -19,3 +19,4 @@ Branch: feat/discord-cards (on top of feat/review-evidence) | Delivery: stacked 
 - L4: Live check as a user: pages change in about 1.3 s, and `/status` and `/review` followed every step of a codex review (37 s). Using it led to more space between PRs and no repeated total.
 - L5: The sandbox server has other bots with `/status`, and theirs can be listed first.
 - L6: Not checked live: the end of the 14 minutes, two reviews at once, and more than one repository (unit tests cover pages across repositories).
+- L7: Native review (risk, resilience, reliability) approved. Its one note doubted that GitHub's GraphQL accepts the `[bot]` login when filtering reviews. Checked live: the API only returns the reviews with that suffix, and `/prs` showed reviewed, outdated and not reviewed PRs correctly.

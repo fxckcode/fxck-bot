@@ -168,6 +168,61 @@ impl TokenSource for GithubAppSource {
     }
 }
 
+#[derive(Deserialize)]
+struct Installation {
+    id: i64,
+    suspended_at: Option<String>,
+}
+
+/// IDs of the app's active installations. Suspended ones cannot issue tokens.
+async fn list_installations(
+    http: &reqwest::Client,
+    api_base: &str,
+    jwt: &str,
+) -> Result<Vec<i64>, AuthError> {
+    const PER_PAGE: usize = 100;
+    let mut ids = Vec::new();
+    for page in 1.. {
+        let res = http
+            .get(format!(
+                "{api_base}/app/installations?per_page={PER_PAGE}&page={page}"
+            ))
+            .bearer_auth(jwt)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header("user-agent", "fxck-bot")
+            .send()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(AuthError::Http(format!("installations returned {status}")));
+        }
+        let found: Vec<Installation> = res
+            .json()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+        let count = found.len();
+        let active = found.into_iter().filter(|i| i.suspended_at.is_none());
+        ids.extend(active.map(|i| i.id));
+        if count < PER_PAGE {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+#[async_trait]
+impl crate::ports::Installations for TokenCache<GithubAppSource> {
+    async fn installation_ids(&self) -> Result<Vec<i64>, crate::ports::PortError> {
+        let fail = |e: AuthError| crate::ports::PortError(e.to_string());
+        let jwt = self.source.app_jwt().map_err(fail)?;
+        list_installations(&self.source.http, &self.source.api_base, &jwt)
+            .await
+            .map_err(fail)
+    }
+}
+
 #[async_trait]
 impl<S: TokenSource> crate::ports::InstallationTokens for TokenCache<S> {
     async fn token(&self, installation_id: i64) -> Result<String, crate::ports::PortError> {
@@ -255,6 +310,33 @@ mod tests {
         });
         assert!(c.get(1).await.is_err());
         assert_eq!(c.get(1).await.unwrap(), "tok-1-1");
+    }
+
+    #[tokio::test]
+    async fn lists_active_installations_across_pages() {
+        let (base, log) = crate::testutil::mock(|r| {
+            let page = if r.path_and_query.ends_with("&page=1") {
+                vec![serde_json::json!({"id": 1, "suspended_at": null}); 100]
+            } else {
+                vec![
+                    serde_json::json!({"id": 2, "suspended_at": "2026-01-01T00:00:00Z"}),
+                    serde_json::json!({"id": 3}),
+                ]
+            };
+            (
+                axum::http::StatusCode::OK,
+                serde_json::json!(page).to_string(),
+            )
+        })
+        .await;
+        let ids = list_installations(&reqwest::Client::new(), &base, "jwt")
+            .await
+            .unwrap();
+        assert_eq!((ids.len(), ids[100]), (101, 3));
+        assert_eq!(
+            log.lock().unwrap()[0].headers["authorization"],
+            "Bearer jwt"
+        );
     }
 
     #[test]

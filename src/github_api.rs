@@ -10,7 +10,7 @@ use crate::ports::{PortError, PrApi};
 
 /// Comment pages scanned for the bot comment (100 per page). Hitting this is an error, never a guess.
 const MAX_COMMENT_PAGES: u32 = 30;
-const PER_PAGE: usize = 100;
+pub(crate) const PER_PAGE: usize = 100;
 
 pub struct GithubRest {
     http: reqwest::Client,
@@ -32,7 +32,13 @@ impl GithubRest {
         })
     }
 
-    fn request(&self, method: Method, path: &str, token: &str, accept: &str) -> RequestBuilder {
+    pub(crate) fn request(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        accept: &str,
+    ) -> RequestBuilder {
         self.http
             .request(method, format!("{}{path}", self.base))
             .bearer_auth(token)
@@ -41,7 +47,17 @@ impl GithubRest {
             .header("user-agent", "fxck-bot")
     }
 
-    async fn send(rb: RequestBuilder) -> Result<Response, PortError> {
+    /// GitHub Enterprise serves REST under `/api/v3` but GraphQL under `/api/graphql`.
+    pub(crate) fn graphql(&self, token: &str, body: &serde_json::Value) -> RequestBuilder {
+        let root = self.base.strip_suffix("/v3").unwrap_or(&self.base);
+        self.http
+            .post(format!("{root}/graphql"))
+            .bearer_auth(token)
+            .header("user-agent", "fxck-bot")
+            .json(body)
+    }
+
+    pub(crate) async fn send(rb: RequestBuilder) -> Result<Response, PortError> {
         let res = rb
             .send()
             .await
@@ -75,7 +91,7 @@ fn check_repo(repo: &str) -> Result<(), PortError> {
     }
 }
 
-const JSON: &str = "application/vnd.github+json";
+pub(crate) const JSON: &str = "application/vnd.github+json";
 
 #[derive(Deserialize)]
 struct Comment {

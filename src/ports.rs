@@ -119,3 +119,48 @@ pub struct Summary {
 pub trait Summarizer: Send + Sync {
     async fn summarize(&self, input: &PrInput) -> Result<Summary, PortError>;
 }
+
+// ---- Open pull requests ----------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiState {
+    Passing,
+    Failing,
+    Pending,
+    /// No checks ran, or the app may not read them.
+    Unknown,
+}
+
+/// `title` is untrusted text written by whoever opened the PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPr {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub draft: bool,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub ci: CiState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPrs {
+    pub repo: String,
+    /// All open PRs; `prs` may hold fewer.
+    pub total: usize,
+    /// Oldest first.
+    pub prs: Vec<OpenPr>,
+}
+
+/// Every installation this app can act on.
+#[async_trait]
+pub trait Installations: Send + Sync {
+    async fn installation_ids(&self) -> Result<Vec<i64>, PortError>;
+}
+
+/// Open PRs of every repository the bot can see. Repositories without any are left out.
+#[async_trait]
+pub trait OpenPrSource: Send + Sync {
+    async fn open_prs(&self) -> Result<Vec<RepoPrs>, PortError>;
+}

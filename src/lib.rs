@@ -2,6 +2,7 @@ pub mod acp;
 pub mod anthropic;
 pub mod github_api;
 pub mod github_auth;
+pub mod github_prs;
 pub mod memory;
 pub mod ports;
 pub mod prompt;

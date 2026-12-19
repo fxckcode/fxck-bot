@@ -110,7 +110,14 @@ REVIEW_AGENTS={"claude":["claude-agent-acp"],"codex":["codex-acp"],"agy":["agy",
 
 Install each agent and sign in first, and follow the isolation advice in [Use a local agent over ACP](#use-a-local-agent-over-acp). These agents are independent of `REVIEW_BACKEND`, which is only used for automatic summaries. On Windows, npm installs commands as scripts that cannot be started directly: use `["node", "C:/path/to/the/package/dist/index.js"]`.
 
-At most two reviews run at once, and each one has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts.
+Agents must prove what they report:
+
+1. Each finding quotes the code that causes it. The bot looks for that code in the diff, discards the finding if it is not there, and comments on the line where it is.
+2. The same agent then tries to refute each finding. Refuted ones are not published.
+
+The rules are in [`.agents/skills`](.agents/skills), and you can use them without the bot. Claude Code, Codex, and Antigravity read [AGENTS.md](AGENTS.md) when they work in this repository. To use the skills in another project, copy the three folders to its `.agents/skills` (Codex and Antigravity) or `.claude/skills` (Claude Code).
+
+At most two reviews run at once, and each step has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts.
 
 **Anyone in the allow-list can publish reviews as the bot and spend your agents' quota.** Treat findings as suggestions: agents can be wrong or be misled by the pull request's own text.
 

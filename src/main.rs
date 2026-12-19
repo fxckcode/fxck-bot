@@ -5,8 +5,10 @@ use anyhow::{Context, Result};
 use fxck_bot::{
     acp::AcpSummarizer,
     anthropic::AnthropicSummarizer,
+    discord,
     github_api::GithubRest,
     github_auth::{GithubAppSource, TokenCache},
+    github_prs::GithubOpenPrs,
     memory::InMemoryQueue,
     ports::{DeliveryStore, JobQueue, Summarizer},
     redis_adapters::{self, RedisQueue},
@@ -103,6 +105,7 @@ async fn main() -> Result<()> {
     let key_path = required_env("GITHUB_PRIVATE_KEY_PATH")?;
     let bot_login = required_env("GITHUB_BOT_LOGIN")?;
     let summarizer = review_summarizer(|name| std::env::var(name))?;
+    let discord_config = discord::Config::from_env(|name| std::env::var(name))?;
     let port: u16 = env_or("PORT", "3000")
         .parse()
         .context("PORT must be a number")?;
@@ -111,9 +114,11 @@ async fn main() -> Result<()> {
     let pem = std::fs::read(&key_path).with_context(|| format!("reading {key_path}"))?;
     let source = GithubAppSource::new(&app_id, &pem, &github_api)?;
 
+    let tokens = Arc::new(TokenCache::new(source));
+    let api = Arc::new(GithubRest::new(&github_api, &bot_login)?);
     let worker = Arc::new(Worker {
-        tokens: Arc::new(TokenCache::new(source)),
-        api: Arc::new(GithubRest::new(&github_api, &bot_login)?),
+        tokens: tokens.clone(),
+        api: api.clone(),
         summarizer,
     });
 
@@ -165,6 +170,17 @@ async fn main() -> Result<()> {
         async move { runner.run(shutdown).await }
     });
 
+    let discord_task = discord_config.map(|config| {
+        let prs = Arc::new(GithubOpenPrs::new(tokens, api));
+        let shutdown = stopped(stop_rx.clone());
+        tokio::spawn(async move {
+            // Pull request webhooks keep working without Discord.
+            if let Err(err) = discord::run(config, prs, shutdown).await {
+                tracing::error!("Discord stopped, restart the bot to reconnect: {err:#}");
+            }
+        })
+    });
+
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!(port, "listening");
     axum::serve(listener, webhook::router(state))
@@ -173,6 +189,9 @@ async fn main() -> Result<()> {
 
     // HTTP is down; let in-flight jobs finish before exiting.
     runner_task.await?;
+    if let Some(task) = discord_task {
+        task.await?;
+    }
     Ok(())
 }
 

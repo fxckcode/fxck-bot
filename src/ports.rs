@@ -142,6 +142,17 @@ pub struct OpenPr {
     /// Unix seconds.
     pub created_at: i64,
     pub ci: CiState,
+    /// The latest review by this bot.
+    pub last_review: Option<LastReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReview {
+    pub url: String,
+    /// Unix seconds.
+    pub at: i64,
+    /// Whether it covers the latest commit.
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,10 +168,64 @@ pub struct RepoPrs {
 #[async_trait]
 pub trait Installations: Send + Sync {
     async fn installation_ids(&self) -> Result<Vec<i64>, PortError>;
+    /// `None` when the app is not active on `repo`.
+    async fn installation_for(&self, repo: &str) -> Result<Option<i64>, PortError>;
 }
 
 /// Open PRs of every repository the bot can see. Repositories without any are left out.
 #[async_trait]
 pub trait OpenPrSource: Send + Sync {
     async fn open_prs(&self) -> Result<Vec<RepoPrs>, PortError>;
+}
+
+// ---- Reviews ---------------------------------------------------------------
+
+/// A model that answers one prompt. `data` is untrusted.
+#[async_trait]
+pub trait Agent: Send + Sync {
+    async fn ask(&self, instructions: &str, data: &str) -> Result<String, PortError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDetails {
+    pub title: String,
+    pub body: String,
+    pub head_sha: String,
+}
+
+/// A comment on a line of the new version of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineComment {
+    pub path: String,
+    pub line: u32,
+    pub body: String,
+}
+
+/// Comments only: it never approves or requests changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReview {
+    /// Commit the diff was read from, so lines keep matching if the branch moves.
+    pub commit: String,
+    pub body: String,
+    pub comments: Vec<LineComment>,
+}
+
+#[async_trait]
+pub trait ReviewApi: Send + Sync {
+    /// `None` when the pull request does not exist.
+    async fn details(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<PrDetails>, PortError>;
+    async fn review_diff(&self, token: &str, repo: &str, number: u64) -> Result<String, PortError>;
+    /// Publishes the review and returns its URL.
+    async fn submit_review(
+        &self,
+        token: &str,
+        repo: &str,
+        number: u64,
+        review: &NewReview,
+    ) -> Result<String, PortError>;
 }

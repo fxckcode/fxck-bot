@@ -2,6 +2,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY .agents ./.agents
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime

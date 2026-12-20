@@ -4,11 +4,11 @@
 
 # fxck-bot
 
-`fxck-bot` is a Rust GitHub App that summarizes and labels pull requests. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
+`fxck-bot` is a self-hosted Rust bot that summarizes and labels GitHub pull requests, and lists and reviews them from Discord. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
 
 ## How it works
 
-The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no slash commands or comment triggers. Editing only the PR title or body does not trigger a run.
+The bot runs automatically on `pull_request` events with action `opened`, `synchronize` (a push to the PR branch), or `reopened` and a human sender (`sender.type == "User"`). There are no comment triggers. `/prs`, `/review`, and `/status` run from [Discord](#connect-discord-optional). Editing only the PR title or body does not trigger a run.
 
 The bot posts or updates a single `## Summary` comment and applies any matching labels from its allow-list: `bug`, `feature`, `docs`, `refactor`, `tests`, `chore`, and `dependencies`. A successful run can apply no labels.
 
@@ -61,6 +61,10 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `GITHUB_API_URL` | No | GitHub API base URL; defaults to `https://api.github.com` |
 | `PORT` | No | Bot listener port, or host loopback port with Compose; defaults to `3000` |
 | `REDIS_URL` | No | Compose sets `redis://redis:6379`. For a local process, use e.g. `redis://127.0.0.1:6390`. Unset, the bot uses an in-memory queue and dedupe store that are lost on restart. |
+| `DISCORD_TOKEN` | No | Discord bot token. Unset, Discord is off |
+| `DISCORD_GUILD_ID` | With Discord | ID of the only server where commands work |
+| `DISCORD_ALLOWED_USER_IDS` | With Discord | Comma-separated IDs of the users who may use commands |
+| `REVIEW_AGENTS` | No | JSON object with the agents offered by `/review` in Discord. See [Review from Discord](#review-from-discord) |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
 
 ### Use a local agent over ACP
@@ -81,6 +85,47 @@ Use a dedicated, isolated agent runtime: allow access only to its own credential
 The bot starts a fresh ACP session in an empty directory for every review attempt, supplies no MCP servers, and does not offer filesystem or terminal methods. It denies permission requests with `reject_once` when available, otherwise cancels the request. It asks the Claude adapter to disable tools and sets Codex to read-only with shell and web search disabled. The child gets a limited environment (including `PATH`, `HOME`, and supported CLI home and executable overrides), not the bot's API keys or webhook secret. These precautions do not sandbox an arbitrary adapter or its native tools; only run a trusted adapter in an isolated runtime.
 
 ACP attempts time out after three minutes. If a prompt is in flight, the bot sends `session/cancel`, answers remaining permission requests with `cancelled`, and forcibly stops the agent if the prompt does not finish within 500 ms. The bot reports fixed messages for known errors (including authentication, rate limits, and quota) without logging raw provider error details. ACP uses the same job retry handling as the API.
+
+### Connect Discord (optional)
+
+| Command | What it does |
+| --- | --- |
+| `/prs` | Lists the open pull requests of every repository where the GitHub App is installed, in pages, with author, age, CI state, and whether the bot reviewed the latest commit |
+| `/review` | Reviews one pull request and shows each step as it happens. See [Review from Discord](#review-from-discord) |
+| `/status` | Shows running and latest reviews. It updates by itself for 14 minutes |
+
+Only `/review` uses a model. The bot connects out to Discord, so it needs no public URL.
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications), create an application. Under **Bot**, reset the token and save it as `DISCORD_TOKEN`. Keep it as private as a password. No privileged intents are needed.
+2. Under **Installation**, use a guild install with the `bot` and `applications.commands` scopes and no permissions, then open the install link to add the bot to your server.
+3. In Discord, turn on **Settings → Advanced → Developer Mode**. Right-click your server and your user to copy their IDs into `DISCORD_GUILD_ID` and `DISCORD_ALLOWED_USER_IDS`.
+
+**Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.
+
+A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
+
+#### Review from Discord
+
+`/review` sends the title, description, and diff of one pull request to the agent you choose, then publishes its findings as a GitHub review with comments on the changed lines. It only comments: it never approves or requests changes. The `pr` option suggests open pull requests and also accepts a URL or `owner/repo#number`.
+
+Set `REVIEW_AGENTS` to a JSON object with a name and an ACP command for each agent:
+
+```sh
+REVIEW_AGENTS={"claude":["claude-agent-acp"],"codex":["codex-acp"],"agy":["agy","acp","--process-per-session"]}
+```
+
+Install each agent and sign in first, and follow the isolation advice in [Use a local agent over ACP](#use-a-local-agent-over-acp). These agents are independent of `REVIEW_BACKEND`, which is only used for automatic summaries. On Windows, npm installs commands as scripts that cannot be started directly: use `["node", "C:/path/to/the/package/dist/index.js"]`.
+
+Agents must prove what they report:
+
+1. Each finding quotes the code that causes it. The bot looks for that code in the diff, discards the finding if it is not there, and comments on the line where it is.
+2. The same agent then tries to refute each finding. Refuted ones are not published.
+
+The rules are in [`.agents/skills`](.agents/skills), and you can use them without the bot. Claude Code, Codex, and Antigravity read [AGENTS.md](AGENTS.md) when they work in this repository. To use the skills in another project, copy the three folders to its `.agents/skills` (Codex and Antigravity) or `.claude/skills` (Claude Code).
+
+At most two reviews run at once, and each step has three minutes. Diffs over 60,000 bytes are cut, and the review says so. Reviews in progress are lost if the bot restarts, and the list of latest reviews in `/status` starts empty.
+
+**Anyone in the allow-list can publish reviews as the bot and spend your agents' quota.** Treat findings as suggestions: agents can be wrong or be misled by the pull request's own text.
 
 ## Start the services and connect the webhook
 

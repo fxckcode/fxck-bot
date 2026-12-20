@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Signed GitHub webhook intake with delivery deduplication.
+- Persistent Redis queue with retries and dead-letter handling.
+- Pull request summaries and allow-listed labels through Anthropic API or ACP agents.
+- Discord `/prs`, `/review`, and `/status` commands.
+- Evidence-based review comments with a verification pass before publication.
+
+### Security
+
+- HMAC verification over the original webhook body.
+- Non-root, read-only container deployment defaults.
+- Explicit handling guidance for untrusted pull request text and diffs.
+
+[Unreleased]: https://github.com/fxckcode/fxck-bot/compare/HEAD...HEAD

@@ -1,0 +1,61 @@
+name: Bug report
+description: Report reproducible behavior that is not working as documented
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report vulnerabilities here. Use the private vulnerability form in the Security tab. Remove secrets and private repository data from logs.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release, commit SHA, or container digest.
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options: [Docker Compose, Docker, Local Cargo build, Other]
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Review backend
+      options: [Anthropic API, ACP, Not applicable]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: Provide the smallest reproducible sequence.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and redacted logs
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed tokens, keys, webhook payloads, private diffs, and other sensitive data.
+          required: true

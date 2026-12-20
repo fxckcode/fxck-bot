@@ -2,8 +2,14 @@
 name = "fxck-bot"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Self-hosted GitHub App and Discord bot for summarizing, labeling, and reviewing pull requests"
+readme = "README.md"
 license = "MIT"
 repository = "https://github.com/fxckcode/fxck-bot"
+keywords = ["github-app", "code-review", "discord", "webhooks", "automation"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
 
 [dependencies]
 anyhow = "1"

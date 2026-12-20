@@ -4,7 +4,23 @@
 
 # fxck-bot
 
+[![CI](https://github.com/fxckcode/fxck-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/fxckcode/fxck-bot/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+
 `fxck-bot` is a self-hosted Rust bot that summarizes and labels GitHub pull requests, and lists and reviews them from Discord. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
+
+> **Project status:** early development. Configuration and behavior may change before `v1.0.0`.
+
+## Quick start
+
+1. Register a GitHub App using the permissions in [Register a GitHub App](#register-a-github-app).
+2. Copy `.env.example` to `.env`, fill in the required values, and place the app key at `./github-app.pem`.
+3. Run `docker compose up -d`.
+4. Put an HTTPS reverse proxy in front of `127.0.0.1:3000` and configure the app webhook as `https://<host>/webhook`.
+5. Install the app on a sandbox repository and open a test pull request.
+
+For production guidance, see [Deployment](docs/deployment.md). For internals and trust boundaries, see [Architecture](docs/architecture.md).
 
 ## How it works
 
@@ -226,3 +242,11 @@ The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them 
 ## License
 
 [MIT](LICENSE)
+
+## Community
+
+- [Contributing](CONTRIBUTING.md)
+- [Support](SUPPORT.md)
+- [Security policy](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Changelog](CHANGELOG.md)

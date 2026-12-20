@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/fxckcode/fxck-bot/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue.
+  - name: Support and usage questions
+    url: https://github.com/fxckcode/fxck-bot/blob/main/SUPPORT.md
+    about: Read the support guide before opening a bug report.

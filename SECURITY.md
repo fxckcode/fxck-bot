@@ -2,7 +2,13 @@
 
 ## Reporting a vulnerability
 
-Please do not report security vulnerabilities in public issues. Contact the repository owner privately through GitHub so the report can be assessed before details are disclosed publicly. Include the affected version or commit, impact, and steps to reproduce when safe to do so.
+Do not report security vulnerabilities in public issues. Open the repository's **Security** tab and select **Report a vulnerability** to start a private discussion with the maintainer. Include the affected version or commit, impact, and steps to reproduce when safe to do so.
+
+You should receive an acknowledgement within three business days and an initial assessment within seven business days. Timelines for a fix and disclosure depend on severity and complexity.
+
+## Supported versions
+
+Until the first stable release, only the latest commit on `main` is supported. Security fixes are not backported to older commits or unpublished builds.
 
 ## Deployment notes
 

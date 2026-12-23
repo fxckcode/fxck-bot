@@ -15,7 +15,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Evidence-based review comments with a verification pass before publication.
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
 - Tagged releases publish a Docker image on GHCR and binaries for Linux, macOS and Windows with checksums.
-||||||| parent of 372db9e (feat: add the project website and publish it with GitHub Pages)
 - Project website in `site/`, published to GitHub Pages from `main`.
 
 ### Security

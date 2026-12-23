@@ -6,11 +6,15 @@ on:
     paths:
       - site/**
       - assets/brand/**
+      - dashboard/fonts/**
+      - dashboard/fonts.css
       - .github/workflows/pages.yml
   pull_request:
     paths:
       - site/**
       - assets/brand/**
+      - dashboard/fonts/**
+      - dashboard/fonts.css
       - .github/workflows/pages.yml
   workflow_dispatch:
 

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `/prs` lists the installations it could read and says how many it could not, instead of failing.
 - Signed GitHub webhook intake with delivery deduplication.
 - Persistent Redis queue with retries and dead-letter handling.
 - Pull request summaries and allow-listed labels through Anthropic API or ACP agents.
@@ -16,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
 - Tagged releases publish a Docker image on GHCR and binaries for Linux, macOS and Windows with checksums.
 - Project website in `site/`, published to GitHub Pages from `main`.
+- `/ready` readiness check, separate from the `/health` liveness check.
 
 ### Security
 

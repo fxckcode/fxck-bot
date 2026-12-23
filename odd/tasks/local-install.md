@@ -34,3 +34,6 @@ Runner: `cargo test --locked`. Delivery: `ask-on-risk`.
   save, restart, new commit queued). Four ACP tests fail on Windows here and on `main`.
   The setup page reached GitHub's real "Create GitHub App" screen; no App was created.
   The release workflow has not run. Jobs still waiting are lost when a local install stops.
+- Native review (risk, reliability): approved after one correction (602b244, dashboard wording
+  restored). Non-blocking follow-ups: tests for polling and fresh-install detection, a broken
+  settings file now stops env-only installs, setup refuses a Host without a port.

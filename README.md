@@ -276,7 +276,10 @@ The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them 
 
 ## Community
 
+- [Report a bug](https://github.com/fxckcode/fxck-bot/issues/new?template=bug.yml) or [request a feature](https://github.com/fxckcode/fxck-bot/issues/new?template=feature.yml)
+- [Good first issues](https://github.com/fxckcode/fxck-bot/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 - [Contributing](CONTRIBUTING.md)
+- [Keep the bot running on a server](docs/running-as-a-service.md)
 - [Support](SUPPORT.md)
 - [Security policy](SECURITY.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

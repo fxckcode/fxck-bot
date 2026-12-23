@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::monitor::VersionCheck;
 use super::queries::{self, DAY, Filters, MAX_ATTEMPTS};
 use super::server::Visitor;
 use super::{CachedPrs, Dashboard};
@@ -557,11 +558,20 @@ pub async fn audit(State(app): App, Query(f): Query<AuditFilters>) -> Answer {
 }
 
 pub async fn version(State(app): App) -> Json<Value> {
+    let signals = app.signals.read().await;
+    let (status, latest) = match (app.config.checks_updates, &signals.version_check) {
+        (false, _) => ("disabled", None),
+        (true, VersionCheck::Pending) => ("pending", None),
+        (true, VersionCheck::Unavailable) => ("unavailable", None),
+        (true, VersionCheck::UpToDate) => ("up_to_date", None),
+        (true, VersionCheck::UpdateAvailable(latest)) => ("update_available", Some(latest)),
+    };
     Json(json!({
         "current": env!("CARGO_PKG_VERSION"),
         "build": if cfg!(debug_assertions) { "debug" } else { "release" },
-        "latest": app.signals.read().await.latest_version,
+        "latest": latest,
         "check": app.config.checks_updates,
+        "check_status": status,
         "max_attempts": MAX_ATTEMPTS,
     }))
 }

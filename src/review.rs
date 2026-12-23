@@ -401,9 +401,10 @@ impl ReviewError {
             (Self::EmptyDiff, Lang::Es) => {
                 "Ese pull request no tiene cambios de texto que revisar.".into()
             }
-            (Self::Agent(err), Lang::Es) => {
-                format!("El agente no pudo terminar: {err}. No se publicó nada.")
-            }
+            (Self::Agent(err), Lang::Es) => format!(
+                "El agente no pudo terminar: {} No se publicó nada.",
+                agent_failure_es(Failure::of(None, &err.0))
+            ),
             (Self::Github(_), Lang::Es) => {
                 "GitHub no aceptó una petición. Revisa los logs del bot.".into()
             }
@@ -419,6 +420,24 @@ impl ReviewError {
             Self::UnknownAgent | Self::Busy => failure::UNKNOWN,
             Self::Agent(err) | Self::Github(err) => Failure::of(None, &err.0),
         }
+    }
+}
+
+/// Why an agent stopped, for Spanish readers. The adapters' own messages are English.
+fn agent_failure_es(failure: Failure) -> &'static str {
+    match failure.kind {
+        "anthropic_auth" => "Anthropic rechazó la API key. Revisa ANTHROPIC_API_KEY.",
+        "anthropic_rate" | "agent_rate" => {
+            "El proveedor limitó las peticiones. Espera unos minutos y reinténtalo."
+        }
+        "anthropic_down" => "Anthropic no respondió. Reinténtalo más tarde.",
+        "anthropic_refused" => "Anthropic no aceptó la petición. Revisa el modelo y el crédito.",
+        "model_reply" => "No se pudo usar la respuesta del modelo. Reinténtalo.",
+        "agent_auth" => "El agente necesita iniciar sesión con el usuario que corre el bot.",
+        "quota" => "El agente se quedó sin cuota. Espera a que se renueve o usa otro agente.",
+        "agent_timeout" => "El agente tardó demasiado. Reinténtalo o usa otro agente.",
+        "agent_missing" => "El agente no pudo arrancar. Revisa que su comando esté instalado.",
+        _ => "El agente se detuvo antes de terminar. Revisa los logs del bot.",
     }
 }
 
@@ -1090,6 +1109,13 @@ mod tests {
                 .starts_with("**codex** terminó: 2 críticos\n\n🔴 **crítico** · t")
         );
         assert_eq!(card.footer, "Tardó 1 min 15 s · 1 descartados sin prueba");
+
+        let quota = ReviewError::Agent(PortError(crate::acp::QUOTA_EXHAUSTED.into()));
+        assert_eq!(
+            quota.text(Lang::Es),
+            "El agente no pudo terminar: El agente se quedó sin cuota. \
+             Espera a que se renueve o usa otro agente. No se publicó nada."
+        );
 
         let failed = failed_card(&pr(), &ReviewError::NotFound, Lang::Es);
         assert_eq!(failed.text, "Ese pull request no existe.");

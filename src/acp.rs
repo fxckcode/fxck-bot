@@ -13,7 +13,7 @@ use crate::ports::{Agent, PortError, PrInput, Summarizer, Summary};
 use crate::prompt::{build_user_prompt, parse_summary, system_prompt};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
-const QUOTA_EXHAUSTED: &str =
+pub(crate) const QUOTA_EXHAUSTED: &str =
     "ACP provider quota exhausted; check the provider account or select another model";
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;

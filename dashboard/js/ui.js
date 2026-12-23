@@ -152,8 +152,12 @@
 
   // ---- small components
   const Rel = ({ at }) => { useNow(); return at ? html`<time datetime=${new Date(at).toISOString()} title=${full(at)}>${ago(at)}</time>` : html`<span>Never</span>`; };
-  const prUrl = (repo, n) => `https://github.com/${repo}/pull/${n}`;
+  function prUrl(repo, n) {
+    if (typeof repo !== 'string' || !/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/.test(repo) || !Number.isSafeInteger(n) || n < 1) return null;
+    return `https://github.com/${repo}/pull/${n}`;
+  }
   function Ext({ to, children, cls = '', label }) {
+    if (!to) return null;
     const stop = (e) => e.stopPropagation();
     return html`<a class=${'ext ' + cls} href=${to} target="_blank" rel="noopener noreferrer" onClick=${stop} aria-label=${label}>${children}<${Icon} name="external-link" size=${14} label=${label ? null : 'Opens GitHub'} /></a>`;
   }

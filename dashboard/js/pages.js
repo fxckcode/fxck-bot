@@ -108,7 +108,7 @@
     const [ask, setAsk] = useState(false);
     if (q.status === 404) return html`<${NotKept} text=${q.error.message} />`;
     return html`<${Load} q=${q} rows=${8}>${(d) => {
-      const rounds = Array.from({ length: d.round }, (_, i) => i + 1);
+      const rounds = Array.from({ length: d.round }, (_, i) => i + 1), pull = prUrl(d.repo, d.pr);
       return html`<${Head} crumbs=${html`<a href="#/activity">Activity</a><${Icon} name="chevron-right" size=${14} /><span>Delivery ${d.id.slice(0, 4)}…</span>`} title=${`${d.repo}#${d.pr}`}><${RowBadge} row=${d} now=${now} /><//>
       <p class="sub">${d.title}</p>
       <div class="split"><section class="card" aria-labelledby="t-h"><h2 id="t-h">What happened</h2><ol class="timeline">
@@ -117,12 +117,12 @@
         <${Node} title="Queued" at=${d.received_at + 12}><p class="muted">First time this delivery is seen.</p><//>
         ${rounds.map((r) => { const list = d.attempts.filter((a) => a.round === r), by = d.retries.find((x) => x.round === r); return html`${by && html`<${Node} title=${`Retried by ${by.by}`} at=${by.at}><p class="muted">The attempts start again from one.</p><//>`}${d.status === 'skipped' ? null : list.map((a, i) => html`<${Attempt} key=${r + '-' + a.n} a=${a} max=${d.max} now=${now} open=${r === d.round && i === list.length - 1} />`)}${list.length > 0 && list[list.length - 1].error && list[list.length - 1].finished_at && !list[list.length - 1].next_retry_at && (r < d.round || d.status === 'dead') && html`<${Node} state="bad" title="Moved to the dead-letter list" at=${list[list.length - 1].finished_at}><p class="muted">It used its ${d.max} attempts. Nothing was posted.</p><//>`}`; })}
         ${d.status === 'queued' && html`<${Node} state="now" title="Waiting for its turn" />`}
-        ${d.status === 'failed' && html`<${Node} state="bad" title="Stopped" at=${d.finished_at}><p class="muted">${resultText(d)}. ${d.error ? d.error.fix : 'Push again to the pull request to get a summary.'}</p><//>`}
+        ${d.status === 'failed' && html`<${Node} state="bad" title="Stopped" at=${d.finished_at}><p class="muted">${resultText(d).replace(/\.+$/, '')}. ${d.error ? d.error.fix : 'Push again to the pull request to get a summary.'}</p><//>`}
         ${d.status === 'skipped' && html`<${Node} state="off" title="Skipped" at=${d.finished_at}><p class="muted">${REASONS[d.reason]}.</p><//>`}
         ${d.status === 'posted' && html`<${Node} title=${d.created ? 'Summary posted' : 'Summary updated'} at=${d.finished_at}><div class="chips">${d.labels.length ? d.labels.map((l) => html`<span class="chip">${l}</span>`) : html`<span class="muted">No label matched.</span>`}</div><//>`}
       </ol></section>
       <aside class="card side" aria-label="Details"><dl class="kv"><div><dt>Delivery ID</dt><dd><${Id} value=${d.id} /></dd></div><div><dt>Event</dt><dd class="mono">${d.event}, ${d.action}</dd></div><div><dt>Sent by</dt><dd>${d.sender}</dd></div><div><dt>Received</dt><dd><${Rel} at=${d.received_at} /></dd></div><div><dt>Total time</dt><dd>${d.finished_at ? dur(d.finished_at - d.received_at) : dur(now - d.received_at)}</dd></div></dl>
-        <div class="stack"><${Ext} to=${prUrl(d.repo, d.pr)}>See the pull request<//></div>
+        ${pull && html`<div class="stack"><${Ext} to=${pull}>See the pull request<//></div>`}
         ${d.status === 'dead' && html`<div class="stack"><p>${d.error.fix}</p><${Btn} kind="main" icon="rotate-ccw" onClick=${() => setAsk(true)}>Retry<//></div>`}
         <p class="muted small">The payload, the diff and the model’s answer are never shown here.</p></aside></div>
       ${ask && html`<${RetryDialog} rows=${[d]} onClose=${() => setAsk(false)} />`}`;

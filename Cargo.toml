@@ -2,7 +2,7 @@
 name = "fxck-bot"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Self-hosted GitHub App and Discord bot for summarizing, labeling, and reviewing pull requests"
 readme = "README.md"
 license = "MIT"
@@ -23,7 +23,7 @@ hmac = "0.13"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 reqwest = { version = "0.13.5", features = ["json"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serenity = { version = "0.12.5", default-features = false, features = ["builder", "client", "gateway", "http", "model", "rustls_backend"] }

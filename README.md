@@ -12,7 +12,20 @@
 
 > **Project status:** early development. Configuration and behavior may change before `v1.0.0`.
 
-## Quick start
+## Install on your computer
+
+No Docker, Redis, public address or `.env` file needed.
+
+1. Download `fxck-bot` for your system from [Releases](https://github.com/fxckcode/fxck-bot/releases), or build it with `cargo install --locked --git https://github.com/fxckcode/fxck-bot`.
+2. Run it from a terminal. On macOS and Linux, run `chmod +x` on the file first. The downloads are not code-signed, so Windows and macOS may warn before the first run.
+3. Open the setup link it prints. Only that link works, and only on this computer.
+4. Choose the Anthropic API or a signed-in ACP agent, set a dashboard password, then create the GitHub App with one click and install it on your repositories.
+
+The bot then asks GitHub for new pull requests and commits every minute. Pull requests that are already open the first time are left alone. It works only while the program is running, and jobs still waiting when it stops are lost.
+
+Settings are saved in `%APPDATA%\fxck-bot` (Windows) or `~/.config/fxck-bot` (macOS and Linux), together with the App's private key and the history. Keep that folder private: it holds your secrets. Environment variables override the saved values. Delete `config.json` to set up again.
+
+## Run it on a server
 
 1. Register a GitHub App using the permissions in [Register a GitHub App](#register-a-github-app).
 2. Copy `.env.example` to `.env`, fill in the required values, and place the app key at `./github-app.pem`.
@@ -74,6 +87,8 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `ACP_AGENT` | No (ACP only) | Preset: `claude`, `codex`, `opencode`, or `agy` |
 | `ACP_COMMAND` | In ACP mode without a preset | ACP v1 stdio executable or wrapper on `PATH`, or an absolute path. Overrides the preset executable. |
 | `ACP_ARGS` | No (ACP only) | JSON array of strings replacing the preset arguments. Defaults to `[]` without a preset. No shell expansion. |
+| `GITHUB_EVENTS` | No | `webhook` (default) waits for GitHub. `poll` asks GitHub every minute and listens only on localhost |
+| `FXCKBOT_CONFIG` | No | Settings file to read; defaults to `config.json` in the folder above |
 | `GITHUB_API_URL` | No | GitHub API base URL; defaults to `https://api.github.com` |
 | `PORT` | No | Bot listener port, or host loopback port with Compose; defaults to `3000` |
 | `REDIS_URL` | No | Compose sets `redis://redis:6379`. For a local process, use e.g. `redis://127.0.0.1:6390`. Unset, the bot uses an in-memory queue and dedupe store that are lost on restart. |

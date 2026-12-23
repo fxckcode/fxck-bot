@@ -49,13 +49,14 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", run: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", run: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", run: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: "", run: false }
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
     defaults:
       run:
         shell: bash
@@ -65,34 +66,27 @@ jobs:
         with:
           toolchain: 1.88.0
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Name and hash the file
         run: |
-          name="fxck-bot-$VERSION-${{ matrix.target }}"
-          mkdir "$name"
-          cp README.md LICENSE CHANGELOG.md .env.example "$name/"
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/${{ matrix.target }}/release/fxck-bot.exe" "$name/"
-            7z a -tzip "$name.zip" "$name" > /dev/null
-            archive="$name.zip"
-          else
-            cp "target/${{ matrix.target }}/release/fxck-bot" "$name/"
-            tar -czf "$name.tar.gz" "$name"
-            archive="$name.tar.gz"
-          fi
-          # Without configuration it must start and stop at the first missing setting.
-          out="$(cd "$RUNNER_TEMP" && env -u GITHUB_WEBHOOK_SECRET "$GITHUB_WORKSPACE/$name/fxck-bot" 2>&1 || true)"
-          echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
+          file="fxck-bot-$TARGET$EXT"
+          cp "target/$TARGET/release/fxck-bot$EXT" "$file"
           if command -v sha256sum > /dev/null; then
-            sha256sum "$archive" > "$archive.sha256"
+            sha256sum "$file" > "$file.sha256"
           else
-            shasum -a 256 "$archive" > "$archive.sha256"
+            shasum -a 256 "$file" > "$file.sha256"
           fi
-          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "FILE=$file" >> "$GITHUB_ENV"
+      - name: Check it starts
+        if: matrix.run
+        run: |
+          # Without configuration or setup page it must stop at the first missing setting.
+          out="$(cd "$RUNNER_TEMP" && env -u GITHUB_WEBHOOK_SECRET DASHBOARD_ENABLED=false "$GITHUB_WORKSPACE/$FILE" 2>&1 || true)"
+          echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$VERSION" "$ARCHIVE" "$ARCHIVE.sha256"
+        run: gh release upload "$VERSION" "$FILE" "$FILE.sha256"
 
   image:
     needs: draft
@@ -112,7 +106,7 @@ jobs:
             --label "org.opencontainers.image.version=${VERSION#v}" \
             --label "org.opencontainers.image.licenses=MIT" \
             -t "$image:${VERSION#v}" .
-          out="$(docker run --rm "$image:${VERSION#v}" 2>&1 || true)"
+          out="$(docker run --rm -e DASHBOARD_ENABLED=false "$image:${VERSION#v}" 2>&1 || true)"
           echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image:${VERSION#v}"

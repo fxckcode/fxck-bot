@@ -3,8 +3,8 @@
 Each version tag (`v0.1.0`, `v0.2.0`, …) publishes:
 
 - A Docker image: `ghcr.io/fxckcode/fxck-bot:<version>` and `:latest`.
-- Archives for Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`), each with a `.sha256` file.
-- `SHA256SUMS` with the checksums of every archive.
+- Binaries named `fxck-bot-<target>` for Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`, with `.exe`), each with a `.sha256` file.
+- `SHA256SUMS` with the checksums of every binary.
 - Release notes taken from that version's section in [CHANGELOG.md](../CHANGELOG.md).
 
 The bot never updates itself. With `DASHBOARD_UPDATE_CHECK=true` the dashboard says when a newer release exists.
@@ -48,13 +48,13 @@ Releases before `v1.0.0` can change the queue or history format. The release not
 
 ## Binaries
 
-Download the archive for your system and `SHA256SUMS` from the [releases page](https://github.com/fxckcode/fxck-bot/releases), then check it:
+Download the binary for your system and `SHA256SUMS` from the [releases page](https://github.com/fxckcode/fxck-bot/releases), then check it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
 ```
 
-The binary needs Redis and the same settings as the image. See [Deployment](deployment.md) for the settings.
+On your own computer, run it and follow the setup link it prints (see [Install on your computer](../README.md#install-on-your-computer)). On a server it takes the same settings as the image; see [Deployment](deployment.md). To update, replace the file with the new version and start it again.
 
 ## Cutting a release (maintainers)
 
@@ -62,4 +62,4 @@ The binary needs Redis and the same settings as the image. See [Deployment](depl
 2. Set `version = "X.Y.Z"` in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
 3. Merge, then tag the merge commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
-The [release workflow](../.github/workflows/release.yml) refuses a tag that does not match `Cargo.toml` or has no changelog section. It creates a draft, uploads the archives and the image, checks the checksums and only then publishes the release.
+The [release workflow](../.github/workflows/release.yml) refuses a tag that does not match `Cargo.toml` or has no changelog section. It creates a draft, uploads the binaries and the image, checks the checksums and only then publishes the release.

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `/prs` lists the installations it could read and says how many it could not, instead of failing.
 - `/review` lists its findings in the review body when a push makes GitHub reject the line comments.
 - Signed GitHub webhook intake with delivery deduplication.
 - Persistent Redis queue with retries and dead-letter handling.
@@ -15,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Discord `/prs`, `/review`, and `/status` commands.
 - Evidence-based review comments with a verification pass before publication.
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
+- `/ready` readiness check, separate from the `/health` liveness check.
 
 ### Security
 

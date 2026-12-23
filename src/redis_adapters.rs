@@ -318,6 +318,15 @@ impl DeliveryStore for RedisQueue {
         let _: u64 = conn.del(self.delivery_key(id)).await.map_err(err)?;
         Ok(())
     }
+
+    async fn ready(&self) -> Result<(), PortError> {
+        let mut conn = self.conn.clone();
+        let _: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -432,6 +441,13 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    #[ignore = "needs REDIS_URL"]
+    async fn a_connected_queue_is_ready() {
+        let (q, _) = queue("ready", 3).await;
+        q.ready().await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "needs REDIS_URL"]

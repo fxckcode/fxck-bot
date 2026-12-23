@@ -13,6 +13,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+dunce = "1"
 async-trait = "0.1"
 axum = "0.8"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }

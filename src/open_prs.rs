@@ -2,6 +2,7 @@
 
 use crate::activity::Snapshot;
 use crate::card::{Card, Tone};
+use crate::lang::Lang;
 use crate::ports::{CiState, OpenPr, RepoPrs};
 
 const MAX_TITLE_CHARS: usize = 80;
@@ -28,33 +29,43 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 /// Whether the bot is reviewing the PR, already did, or should do it again.
-fn review_status(repo: &str, pr: &OpenPr, activity: &Snapshot) -> String {
+fn review_status(repo: &str, pr: &OpenPr, activity: &Snapshot, lang: Lang) -> String {
+    let t = |en, es| lang.pick(en, es);
     let running = activity
         .running
         .iter()
         .find(|r| r.pr.number == pr.number && r.pr.repo.eq_ignore_ascii_case(repo));
     if let Some(r) = running {
         return format!(
-            "⏳ {} is {} · started <t:{}:R>",
+            "⏳ {} {} {} · {} <t:{}:R>",
             r.agent,
-            r.stage.doing(),
+            t("is", "está"),
+            r.stage.doing(lang),
+            t("started", "empezó"),
             r.since
         );
     }
+    let reviewed = t("Reviewed", "Revisado");
     match &pr.last_review {
-        Some(r) if r.current => format!("✅ [Reviewed]({}) <t:{}:R>", r.url, r.at),
-        Some(r) => format!("🔄 [Reviewed]({}) <t:{}:R>, new commits since", r.url, r.at),
-        None => "⚪ Not reviewed".into(),
+        Some(r) if r.current => format!("✅ [{reviewed}]({}) <t:{}:R>", r.url, r.at),
+        Some(r) => format!(
+            "🔄 [{reviewed}]({}) <t:{}:R>, {}",
+            r.url,
+            r.at,
+            t("new commits since", "con commits nuevos desde entonces")
+        ),
+        None => t("⚪ Not reviewed", "⚪ Sin revisar").into(),
     }
 }
 
 /// Two small lines under the title keep the list easy to scan.
 /// The title stays outside the link: Discord shows escapes literally inside link text.
-fn pr_lines(repo: &str, pr: &OpenPr, activity: &Snapshot) -> String {
+fn pr_lines(repo: &str, pr: &OpenPr, activity: &Snapshot, lang: Lang) -> String {
+    let t = |en, es| lang.pick(en, es);
     let ci = match pr.ci {
-        CiState::Passing => " · 🟢 CI passing",
-        CiState::Failing => " · 🔴 CI failing",
-        CiState::Pending => " · 🟡 CI pending",
+        CiState::Passing => t(" · 🟢 CI passing", " · 🟢 CI en verde"),
+        CiState::Failing => t(" · 🔴 CI failing", " · 🔴 CI fallando"),
+        CiState::Pending => t(" · 🟡 CI pending", " · 🟡 CI pendiente"),
         CiState::Unknown => "",
     };
     format!(
@@ -64,21 +75,37 @@ fn pr_lines(repo: &str, pr: &OpenPr, activity: &Snapshot) -> String {
         plain(&pr.title),
         plain(&pr.author),
         pr.created_at,
-        if pr.draft { " · draft" } else { "" },
-        review_status(repo, pr, activity),
+        if pr.draft {
+            t(" · draft", " · borrador")
+        } else {
+            ""
+        },
+        review_status(repo, pr, activity, lang),
     )
 }
 
 /// The repository's pull request page, taken from a PR link so it also works on GitHub Enterprise.
-fn header(repo: &RepoPrs, pr: &OpenPr) -> String {
+fn header(repo: &RepoPrs, pr: &OpenPr, lang: Lang) -> String {
+    let open = lang.pick("open", "abiertos");
     match pr.url.rsplit_once("/pull/") {
-        Some((base, _)) => format!("### [{}]({base}/pulls) · {} open\n", repo.repo, repo.total),
-        None => format!("### {} · {} open\n", plain(&repo.repo), repo.total),
+        Some((base, _)) => format!(
+            "### [{}]({base}/pulls) · {} {open}\n",
+            repo.repo, repo.total
+        ),
+        None => format!("### {} · {} {open}\n", plain(&repo.repo), repo.total),
     }
 }
 
 /// `page` starts at 0 and is clamped, because PRs may close while the card is open.
-pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
+/// `unreadable` counts the app installations whose pull requests could not be read.
+pub fn card(
+    repos: &[RepoPrs],
+    page: usize,
+    activity: &Snapshot,
+    unreadable: usize,
+    lang: Lang,
+) -> Card {
+    let t = |en, es| lang.pick(en, es);
     let all: Vec<_> = repos
         .iter()
         .flat_map(|repo| repo.prs.iter().map(move |pr| (repo, pr)))
@@ -89,33 +116,80 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
     let mut current = "";
     for (repo, pr) in all.iter().skip(page * PRS_PER_PAGE).take(PRS_PER_PAGE) {
         if repo.repo != current {
-            text.push_str(&header(repo, pr));
+            text.push_str(&header(repo, pr, lang));
             current = &repo.repo;
         }
-        text.push_str(&pr_lines(&repo.repo, pr, activity));
+        text.push_str(&pr_lines(&repo.repo, pr, activity, lang));
     }
-    if all.is_empty() {
-        text.push_str("None in the repositories where the GitHub App is installed.");
+    if all.is_empty() && unreadable > 0 {
+        text.push_str(t(
+            "None in the repositories that could be read.",
+            "Ninguno en los repositorios que se pudieron leer.",
+        ));
+    } else if all.is_empty() {
+        text.push_str(t(
+            "None in the repositories where the GitHub App is installed.",
+            "Ninguno en los repositorios donde está instalada la GitHub App.",
+        ));
     }
     let total: usize = repos.iter().map(|r| r.total).sum();
+    // In the footer, so it never takes room from the listed pull requests.
     let mut footer = Vec::new();
+    match unreadable {
+        0 => {}
+        1 => footer.push(t(
+            "⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing; check the bot logs",
+            "⚠️ No se pudo leer 1 instalación de la GitHub App, faltan sus pull requests; revisa los logs del bot",
+        ).into()),
+        n => footer.push(lang.pick(
+            format!("⚠️ {n} installations of the GitHub App could not be read, their pull requests are missing; check the bot logs"),
+            format!("⚠️ No se pudieron leer {n} instalaciones de la GitHub App, faltan sus pull requests; revisa los logs del bot"),
+        )),
+    }
     if last > 0 {
-        footer.push(format!("Page {} of {}", page + 1, last + 1));
+        let (word, of) = lang.pick(("Page", "of"), ("Página", "de"));
+        footer.push(format!("{word} {} {of} {}", page + 1, last + 1));
     }
     if repos.len() > 1 {
-        footer.push(format!("{total} open in {} repositories", repos.len()));
+        let (open, repositories) =
+            lang.pick(("open in", "repositories"), ("abiertos en", "repositorios"));
+        footer.push(format!("{total} {open} {} {repositories}", repos.len()));
     }
     if total > all.len() {
-        footer.push("only the oldest of each are listed".into());
+        footer.push(
+            t(
+                "only the oldest of each are listed",
+                "solo se listan los más antiguos de cada uno",
+            )
+            .into(),
+        );
     }
-    let mut card = Card::new(Tone::Info, "Open pull requests", text).footer(footer.join(" · "));
+    let tone = if unreadable > 0 {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
+    let title = t("Open pull requests", "Pull requests abiertos");
+    let mut card = Card::new(tone, title, text).footer(footer.join(" · "));
     if last > 0 {
         let previous = page.saturating_sub(1);
         card = card
-            .press("Previous", format!("prs:previous:{previous}"), page > 0)
-            .press("Next", format!("prs:next:{}", page + 1), page < last);
+            .press(
+                t("Previous", "Anterior"),
+                format!("prs:previous:{previous}"),
+                page > 0,
+            )
+            .press(
+                t("Next", "Siguiente"),
+                format!("prs:next:{}", page + 1),
+                page < last,
+            );
     }
-    card.press("Refresh", format!("prs:refresh:{page}"), true)
+    card.press(
+        t("Refresh", "Actualizar"),
+        format!("prs:refresh:{page}"),
+        true,
+    )
 }
 
 /// Up to 25 open PRs matching every typed word, as (label, `owner/repo#number`).
@@ -167,7 +241,7 @@ mod tests {
     }
 
     fn text(repos: &[RepoPrs]) -> String {
-        card(repos, 0, &Snapshot::default()).text
+        card(repos, 0, &Snapshot::default(), 0, Lang::En).text
     }
 
     /// Labels of the buttons that can be pressed, with their IDs.
@@ -207,7 +281,14 @@ mod tests {
             ..pr(1, "t")
         };
         let of = |pr: OpenPr, activity: &Activity| {
-            let text = card(&[repo("o/r", vec![pr])], 0, &activity.snapshot()).text;
+            let text = card(
+                &[repo("o/r", vec![pr])],
+                0,
+                &activity.snapshot(),
+                0,
+                Lang::En,
+            )
+            .text;
             text.trim_end().lines().last().unwrap().to_owned()
         };
         let activity = Activity::new();
@@ -233,7 +314,7 @@ mod tests {
 
     #[test]
     fn says_so_when_there_is_nothing_open() {
-        let empty = card(&[], 3, &Snapshot::default());
+        let empty = card(&[], 3, &Snapshot::default(), 0, Lang::En);
         assert_eq!(
             empty.text,
             "None in the repositories where the GitHub App is installed."
@@ -250,7 +331,7 @@ mod tests {
             ..repo("o/b", (7..=11).map(|n| pr(n, "t")).collect())
         };
         let repos = [first, second];
-        let page = |n| card(&repos, n, &Snapshot::default());
+        let page = |n| card(&repos, n, &Snapshot::default(), 0, Lang::En);
         let numbers = |card: &Card| -> Vec<u64> {
             let starts = card.text.lines().filter_map(|l| l.strip_prefix("**[#"));
             starts
@@ -320,6 +401,65 @@ mod tests {
         assert!(
             out.iter()
                 .all(|(l, v)| l.chars().count() <= 100 && v.chars().count() <= 100)
+        );
+    }
+
+    #[test]
+    fn the_list_speaks_the_language_of_whoever_asked() {
+        let activity = Activity::new();
+        let job = activity.start(
+            "codex",
+            &PrRef {
+                repo: "o/r".into(),
+                number: 7,
+            },
+        );
+        job.stage(Stage::Reviewing);
+        let repos = [repo("o/r", vec![pr(7, "First")])];
+        let es = card(&repos, 0, &activity.snapshot(), 0, Lang::Es);
+        assert_eq!(es.title, "Pull requests abiertos");
+        assert!(es.text.contains("· 1 abiertos\n"), "{}", es.text);
+        assert!(
+            es.text
+                .contains("⏳ codex está buscando problemas · empezó <t:"),
+            "{}",
+            es.text
+        );
+        let en = card(&repos, 0, &activity.snapshot(), 0, Lang::En);
+        assert!(
+            en.text
+                .contains("⏳ codex is looking for problems · started <t:")
+        );
+        assert_eq!(en.title, "Open pull requests");
+    }
+
+    #[test]
+    fn missing_installations_are_named_and_never_look_like_an_empty_list() {
+        let partial = card(
+            &[repo("o/r", vec![pr(7, "First")])],
+            0,
+            &Snapshot::default(),
+            1,
+            Lang::En,
+        );
+        assert_eq!(partial.tone, Tone::Warning);
+        assert!(partial.footer.starts_with(
+            "⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing"
+        ));
+        assert!(partial.text.contains("First"));
+
+        let none_readable = card(&[], 0, &Snapshot::default(), 2, Lang::En);
+        assert!(none_readable.footer.starts_with("⚠️ 2 installations"));
+        assert_eq!(
+            none_readable.text,
+            "None in the repositories that could be read."
+        );
+
+        let empty = card(&[], 0, &Snapshot::default(), 0, Lang::En);
+        assert_eq!(empty.tone, Tone::Info);
+        assert_eq!(
+            empty.text,
+            "None in the repositories where the GitHub App is installed."
         );
     }
 }

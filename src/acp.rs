@@ -13,7 +13,7 @@ use crate::ports::{Agent, PortError, PrInput, Summarizer, Summary};
 use crate::prompt::{build_user_prompt, parse_summary, system_prompt};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(180);
-const QUOTA_EXHAUSTED: &str =
+pub(crate) const QUOTA_EXHAUSTED: &str =
     "ACP provider quota exhausted; check the provider account or select another model";
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -36,9 +36,8 @@ impl AcpAgent {
     ) -> Result<String, PortError> {
         let workspace =
             tempfile::tempdir().map_err(|_| PortError("could not create ACP workspace".into()))?;
-        let cwd = workspace
-            .path()
-            .canonicalize()
+        // Plain `canonicalize` gives `\\?\C:\...` on Windows, which agents do not see as their cwd.
+        let cwd = dunce::canonicalize(workspace.path())
             .map_err(|_| PortError("could not resolve ACP workspace".into()))?;
         let mut command = Command::new(&self.command);
         command
@@ -110,9 +109,9 @@ impl Summarizer for AcpAgent {
 #[async_trait]
 impl Agent for AcpAgent {
     async fn ask(&self, instructions: &str, data: &str) -> Result<String, PortError> {
-        let prompt =
-            format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}");
-        let reply = self.ask_with_timeout(&prompt, REVIEW_TIMEOUT).await?;
+        let reply = self
+            .ask_with_timeout(&agent_prompt(instructions, data), REVIEW_TIMEOUT)
+            .await?;
         if is_quota_notice(&reply) {
             return Err(PortError(QUOTA_EXHAUSTED.into()));
         }
@@ -120,14 +119,29 @@ impl Agent for AcpAgent {
     }
 }
 
+fn agent_prompt(instructions: &str, data: &str) -> String {
+    format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}")
+}
+
 /// Some agents end a turn normally with a notice instead of reporting an error.
-/// Every real answer is a JSON object.
+/// Every real answer is a JSON object, and a notice says the limit was hit,
+/// so a plain answer that only mentions a quota is not one.
 fn is_quota_notice(reply: &str) -> bool {
+    const LIMITS: [&str; 3] = ["quota", "usage limit", "rate limit"];
+    const HIT: [&str; 8] = [
+        "reached",
+        "exceeded",
+        "exhausted",
+        "resets in",
+        "hit your",
+        "hit the",
+        "ran out",
+        "out of quota",
+    ];
     let text = reply.to_lowercase();
     !text.contains('{')
-        && ["quota", "usage limit", "rate limit"]
-            .iter()
-            .any(|notice| text.contains(notice))
+        && LIMITS.iter().any(|limit| text.contains(limit))
+        && HIT.iter().any(|hit| text.contains(hit))
 }
 
 const PROMPT_ID: u64 = 3;
@@ -339,6 +353,10 @@ fn rpc_error(method: &str, error: &Value) -> PortError {
     PortError(message.into())
 }
 
+/// The interpreter for the fake agent in tests. Windows has no `python3` outside the Store.
+#[cfg(test)]
+pub(crate) const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,7 +369,14 @@ mod tests {
         ] {
             assert!(is_quota_notice(notice), "{notice}");
         }
-        for answer in [r#"{"summary": "Adds a quota check"}"#, "Looks fine", ""] {
+        for answer in [
+            r#"{"summary": "Adds a quota check"}"#,
+            "Looks fine",
+            "",
+            "The quota check in this change looks correct.",
+            "Adds a rate limit to the login endpoint.",
+            "The white quota badge is out of scope here.",
+        ] {
             assert!(!is_quota_notice(answer), "{answer}");
         }
     }
@@ -365,7 +390,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("status");
             let agent = AcpAgent::new(
-                "python3".into(),
+                PYTHON.into(),
                 vec![
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
                     scenario.into(),
@@ -377,11 +402,7 @@ mod tests {
                 body: String::new(),
                 diff: "+hello\n".into(),
             };
-            let prompt = format!(
-                "{}\nDo not use tools.\n{}",
-                system_prompt(),
-                build_user_prompt(&input)
-            );
+            let prompt = agent_prompt(&system_prompt(), &build_user_prompt(&input));
             let err = timeout(
                 Duration::from_secs(5),
                 agent.ask_with_timeout(&prompt, Duration::from_secs(1)),

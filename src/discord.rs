@@ -20,6 +20,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::activity::{Activity, Stage, unix_now};
 use crate::card::{Button, Card, Tone};
+use crate::lang::{Lang, SPANISH_LOCALES};
 use crate::open_prs;
 use crate::ports::{OpenPrSource, PortError, RepoPrs};
 use crate::review::{PrRef, Reviews, failed_card, progress_card};
@@ -30,6 +31,9 @@ const STATUS: &str = "status";
 const REFRESH_STATUS: &str = "status:refresh";
 /// Suggestions and pages ask for PRs often, so GitHub is read at most this often for them.
 const PRS_TTL: Duration = Duration::from_secs(60);
+/// Open pull requests the app could read, and how many installations it could not.
+/// `None` when the app is not installed anywhere.
+type Listing = Option<(Vec<RepoPrs>, usize)>;
 /// Discord lets a reply be edited for 15 minutes.
 const LIVE_FOR: Duration = Duration::from_secs(14 * 60);
 
@@ -112,7 +116,7 @@ pub struct Features {
 struct Handler {
     access: Access,
     features: Features,
-    cached_prs: Mutex<Option<(Instant, Vec<RepoPrs>)>>,
+    cached_prs: Mutex<Option<(Instant, Listing)>>,
 }
 
 /// Enough of an ID to tell people apart, without revealing it.
@@ -177,6 +181,23 @@ fn option<'a>(command: &'a CommandInteraction, name: &str) -> &'a str {
     }
 }
 
+/// A slash command described in English, and in Spanish for Discord users who use it.
+fn command(name: &str, en: &str, es: &str) -> CreateCommand {
+    SPANISH_LOCALES
+        .iter()
+        .fold(CreateCommand::new(name).description(en), |c, locale| {
+            c.description_localized(*locale, es)
+        })
+}
+
+/// A required text option, described like [`command`].
+fn text_option(name: &str, en: &str, es: &str) -> CreateCommandOption {
+    let option = CreateCommandOption::new(CommandOptionType::String, name, en).required(true);
+    SPANISH_LOCALES
+        .iter()
+        .fold(option, |o, locale| o.description_localized(*locale, es))
+}
+
 /// Only the requester sees replies: they can name private repositories.
 async fn reply(ctx: &Context, command: &CommandInteraction, text: &str) -> serenity::Result<()> {
     let message = CreateInteractionResponseMessage::new()
@@ -189,19 +210,27 @@ async fn reply(ctx: &Context, command: &CommandInteraction, text: &str) -> seren
 impl Handler {
     async fn run(&self, ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
         let user = command.user.id.get();
+        let lang = Lang::of(&command.locale);
         if !self.access.allows(command.guild_id.map(|g| g.get()), user) {
             tracing::warn!(user, "discord command refused");
-            return reply(ctx, command, "You are not allowed to use this bot.").await;
+            let text = lang.pick(
+                "You are not allowed to use this bot.",
+                "No tienes permiso para usar este bot.",
+            );
+            return reply(ctx, command, text).await;
         }
         match (command.data.name.as_str(), &self.features.reviews) {
             (PRS, _) => {
                 // Discord wants an answer within 3 seconds; GitHub may take longer.
                 command.defer_ephemeral(&ctx.http).await?;
-                edit(ctx, command, self.prs_card(0, true).await).await
+                edit(ctx, command, self.prs_card(0, true, lang).await).await
             }
-            (STATUS, _) => self.follow_status(ctx, command).await,
-            (REVIEW, Some(reviews)) => self.review(ctx, command, reviews.as_ref()).await,
-            _ => reply(ctx, command, "Unknown command.").await,
+            (STATUS, _) => self.follow_status(ctx, command, lang).await,
+            (REVIEW, Some(reviews)) => self.review(ctx, command, reviews.as_ref(), lang).await,
+            _ => {
+                let text = lang.pick("Unknown command.", "Comando desconocido.");
+                reply(ctx, command, text).await
+            }
         }
     }
 
@@ -213,31 +242,64 @@ impl Handler {
             return Ok(());
         }
         let id = press.data.custom_id.as_str();
+        // Whoever presses reads the answer, in their own language.
+        let lang = Lang::of(&press.locale);
         let card = match prs_button(id) {
-            Some((page, fresh)) => self.prs_card(page, fresh).await,
-            None if id == REFRESH_STATUS => self.status_card(),
+            Some((page, fresh)) => self.prs_card(page, fresh, lang).await,
+            None if id == REFRESH_STATUS => self.status_card(lang),
             None => return Ok(()),
         };
         let sent = press.edit_response(&ctx.http, message(card)).await;
         sent.map(drop)
     }
 
-    async fn prs_card(&self, page: usize, fresh: bool) -> Card {
+    async fn prs_card(&self, page: usize, fresh: bool, lang: Lang) -> Card {
+        let t = |en, es| lang.pick(en, es);
         match self.read_prs(fresh).await {
-            Ok(repos) => open_prs::card(&repos, page, &self.features.activity.snapshot()),
+            Ok(Some((repos, unreadable))) => open_prs::card(
+                &repos,
+                page,
+                &self.features.activity.snapshot(),
+                unreadable,
+                lang,
+            ),
+            Ok(None) => {
+                let text = t(
+                    "The GitHub App is not installed on any account. Install it on a repository first.",
+                    "La GitHub App no está instalada en ninguna cuenta. Instálala primero en un repositorio.",
+                );
+                let retry = format!("prs:refresh:{page}");
+                let title = t("Open pull requests", "Pull requests abiertos");
+                Card::new(Tone::Notice, title, text).press(
+                    t("Try again", "Reintentar"),
+                    retry,
+                    true,
+                )
+            }
             Err(err) => {
                 tracing::error!(%err, "listing open pull requests failed");
-                let text = "Could not read them from GitHub. Check the bot logs.";
+                let text = t(
+                    "Could not read them from GitHub. Check the bot logs.",
+                    "No se pudieron leer de GitHub. Revisa los logs del bot.",
+                );
                 let retry = format!("prs:refresh:{page}");
-                Card::new(Tone::Bad, "Open pull requests", text).press("Try again", retry, true)
+                let title = t("Open pull requests", "Pull requests abiertos");
+                Card::new(Tone::Bad, title, text).press(t("Try again", "Reintentar"), retry, true)
             }
         }
     }
 
-    fn status_card(&self) -> Card {
+    fn status_card(&self, lang: Lang) -> Card {
         let agents = self.features.reviews.as_ref().map(|r| r.agents());
-        let card = self.features.activity.card(&agents.unwrap_or_default());
-        card.press("Refresh", REFRESH_STATUS.into(), true)
+        let card = self
+            .features
+            .activity
+            .card(&agents.unwrap_or_default(), lang);
+        card.press(
+            lang.pick("Refresh", "Actualizar"),
+            REFRESH_STATUS.into(),
+            true,
+        )
     }
 
     /// Shows the status and keeps it up to date while Discord allows it.
@@ -245,21 +307,25 @@ impl Handler {
         &self,
         ctx: &Context,
         command: &CommandInteraction,
+        lang: Lang,
     ) -> serenity::Result<()> {
+        let t = |en, es| lang.pick(en, es);
         let until = Instant::now() + LIVE_FOR;
         let mut changes = self.features.activity.watch();
         command.defer_ephemeral(&ctx.http).await?;
         loop {
             changes.mark_unchanged();
-            let live = self
-                .status_card()
-                .footer("Updates by itself for 14 minutes");
+            let live = self.status_card(lang).footer(t(
+                "Updates by itself for 14 minutes",
+                "Se actualiza solo durante 14 minutos",
+            ));
             edit(ctx, command, live).await?;
             if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
                 break;
             }
         }
-        edit(ctx, command, self.status_card().footer("No longer live")).await
+        let over = t("No longer live", "Ya no se actualiza");
+        edit(ctx, command, self.status_card(lang).footer(over)).await
     }
 
     async fn suggest(&self, ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
@@ -269,7 +335,8 @@ impl Handler {
             && let Some(typed) = command.data.autocomplete()
         {
             match self.read_prs(false).await {
-                Ok(repos) => {
+                Ok(listing) => {
+                    let repos = listing.map(|(repos, _)| repos).unwrap_or_default();
                     let choices = open_prs::suggest(&repos, typed.value)
                         .into_iter()
                         .map(|(label, value)| AutocompleteChoice::new(label, value));
@@ -282,7 +349,7 @@ impl Handler {
         command.create_response(&ctx.http, response).await
     }
 
-    async fn read_prs(&self, fresh: bool) -> Result<Vec<RepoPrs>, PortError> {
+    async fn read_prs(&self, fresh: bool) -> Result<Listing, PortError> {
         // Held while reading, so quick keystrokes share one request.
         let mut cached = self.cached_prs.lock().await;
         if let Some((read_at, repos)) = &*cached
@@ -291,7 +358,7 @@ impl Handler {
         {
             return Ok(repos.clone());
         }
-        let repos = self.features.prs.open_prs().await?;
+        let repos = self.features.prs.readable_prs().await?;
         *cached = Some((Instant::now(), repos.clone()));
         Ok(repos)
     }
@@ -302,10 +369,14 @@ impl Handler {
         ctx: &Context,
         command: &CommandInteraction,
         reviews: &dyn Reviews,
+        lang: Lang,
     ) -> serenity::Result<()> {
         let agent = option(command, "agent");
         let Some(pr) = PrRef::parse(option(command, "pr")) else {
-            let help = "Pick a suggested pull request, or paste its URL or `owner/repo#number`.";
+            let help = lang.pick(
+                "Pick a suggested pull request, or paste its URL or `owner/repo#number`.",
+                "Elige un pull request sugerido, o pega su URL o `owner/repo#número`.",
+            );
             return reply(ctx, command, help).await;
         };
         command.defer_ephemeral(&ctx.http).await?;
@@ -315,7 +386,7 @@ impl Handler {
         let work = reviews.review(agent, &pr, &by, &stages);
         tokio::pin!(work);
         let result = loop {
-            let card = progress_card(agent, &pr, *stage.borrow_and_update(), started);
+            let card = progress_card(agent, &pr, *stage.borrow_and_update(), started, lang);
             // The review goes on even if its message was dismissed.
             if let Err(err) = edit(ctx, command, card).await {
                 tracing::warn!(err = log_text(err), "showing review progress failed");
@@ -329,11 +400,11 @@ impl Handler {
             Ok(done) => {
                 // The next list shows this review.
                 *self.cached_prs.lock().await = None;
-                done.card(agent, &pr, unix_now() - started)
+                done.card(agent, &pr, unix_now() - started, lang)
             }
             Err(err) => {
                 tracing::error!(?err, agent, repo = pr.repo, pr = pr.number, "review failed");
-                failed_card(&pr, &err)
+                failed_card(&pr, &err, lang)
             }
         };
         edit(ctx, command, card).await
@@ -346,24 +417,36 @@ impl EventHandler for Handler {
         tracing::info!(bot = %ready.user.name, "connected to Discord");
         self.features.connected.send_replace(true);
         let mut commands = vec![
-            CreateCommand::new(PRS).description("List open pull requests and their review status"),
-            CreateCommand::new(STATUS).description("Show what the bot is doing, live"),
+            command(
+                PRS,
+                "List open pull requests and their review status",
+                "Lista los pull requests abiertos y su estado de review",
+            ),
+            command(
+                STATUS,
+                "Show what the bot is doing, live",
+                "Muestra qué está haciendo el bot, en vivo",
+            ),
         ];
         if let Some(reviews) = &self.features.reviews {
-            let text = CommandOptionType::String;
-            let pr = CreateCommandOption::new(text, "pr", "Pick one, or paste its URL")
-                .required(true)
-                .set_autocomplete(true);
-            let mut agent =
-                CreateCommandOption::new(text, "agent", "Who reviews it").required(true);
+            let pr = text_option(
+                "pr",
+                "Pick one, or paste its URL",
+                "Elige uno, o pega su URL",
+            )
+            .set_autocomplete(true);
+            let mut agent = text_option("agent", "Who reviews it", "Quién lo revisa");
             for name in reviews.agents() {
                 agent = agent.add_string_choice(&name, &name);
             }
             commands.push(
-                CreateCommand::new(REVIEW)
-                    .description("Review a pull request and comment on GitHub")
-                    .add_option(pr)
-                    .add_option(agent),
+                command(
+                    REVIEW,
+                    "Review a pull request and comment on GitHub",
+                    "Revisa un pull request y comenta en GitHub",
+                )
+                .add_option(pr)
+                .add_option(agent),
             );
         }
         let guild = GuildId::new(self.access.guild);

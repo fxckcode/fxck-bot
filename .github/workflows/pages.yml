@@ -1,0 +1,62 @@
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - assets/brand/**
+      - dashboard/fonts/**
+      - dashboard/fonts.css
+      - .github/workflows/pages.yml
+  pull_request:
+    paths:
+      - site/**
+      - assets/brand/**
+      - dashboard/fonts/**
+      - dashboard/fonts.css
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Assemble the site
+        run: |
+          mkdir -p _site/brand _site/fonts
+          cp site/* _site/
+          cp assets/brand/*.svg assets/brand/*.png _site/brand/
+          cp dashboard/fonts/*.woff2 _site/fonts/
+          cp dashboard/fonts.css _site/fonts.css
+      - name: Check that local links resolve
+        run: |
+          cd _site
+          grep -oE '(src|href)="[^"#:]+"' index.html | sed -E 's/^(src|href)="(.*)"$/\2/' | sort -u | while read -r path; do
+            [ "$path" = "./" ] && continue
+            test -e "$path" || { echo "::error::Missing $path"; exit 1; }
+          done
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

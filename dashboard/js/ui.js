@@ -67,8 +67,10 @@
     const stream = useLive();
     const [state, set] = useState({ url, loading: true });
     const run = useRef(0), busy = useRef(false), again = useRef(false);
+    const requestedVersion = useRef(stream.version);
     const load = useCallback(async (quiet) => {
       const mine = ++run.current;
+      requestedVersion.current = stream.version;
       if (!quiet) set((old) => (keep && old.data ? { ...old, url, loading: true, error: null } : { url, loading: true }));
       const r = await request('GET', url);
       if (mine !== run.current) return;
@@ -78,12 +80,12 @@
     }, [url]);
     useEffect(() => { load(false); }, [url]);
     useEffect(() => {
-      if (!follow || stream.state !== 'live' || !state.data || state.loading) return; // the first load, or its error, comes first
+      if (!follow || stream.state !== 'live' || state.loading || stream.version === requestedVersion.current) return;
       if (busy.current) { again.current = true; return; }
       busy.current = true; load(true);
       const t = setTimeout(() => { busy.current = false; if (again.current) { again.current = false; load(true); } }, 500);
       return () => { clearTimeout(t); busy.current = false; };
-    }, [stream.version]);
+    }, [stream.version, state.loading]);
     // Until the new page starts loading, the state is still the old page's.
     const own = state.url === url || (keep && state.data) ? state : { url, loading: true };
     return { ...own, reload: () => load(false), refresh: () => load(true) };

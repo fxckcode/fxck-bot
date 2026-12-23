@@ -40,7 +40,7 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
    ```yaml
    services:
      redis:
-       command: ["sh", "-c", "printf 'appendonly yes\\nrequirepass %s\\n' \"$$REDIS_PASSWORD\" | exec redis-server -"]
+       command: ["sh", "-c", "umask 077 && printf 'appendonly yes\\nrequirepass %s\\n' \"$$REDIS_PASSWORD\" > /tmp/redis.conf && exec redis-server /tmp/redis.conf"]
        environment:
          REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
        healthcheck:
@@ -53,7 +53,7 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
    docker compose up -d redis
    ```
 
-   Compose reads `.env` next to `docker-compose.yml` for the password. Redis reads it from its standard input, so it does not show up in the process list.
+   Compose reads `.env` next to `docker-compose.yml` for the password. Redis reads it from a file inside its container, so it does not show up in the process list.
 
 3. Install the agent and sign in **as `fxck-agent`** (for example `sudo -iu fxck-agent claude` and log in). See [Use a local agent over ACP](../README.md#use-a-local-agent-over-acp) for the commands each preset expects.
 

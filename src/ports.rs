@@ -24,6 +24,10 @@ pub trait DeliveryStore: Send + Sync {
     async fn enqueue_once(&self, job: Job) -> Result<bool, PortError>;
     /// Forgets `id` so a dead-lettered delivery can be accepted again.
     async fn release(&self, id: &str) -> Result<(), PortError>;
+    /// Whether new deliveries can be accepted right now.
+    async fn ready(&self) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// A job handed to a consumer. It stays "in flight" until acked, retried or dead-lettered.

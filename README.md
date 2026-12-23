@@ -29,7 +29,7 @@ Settings are saved in `%APPDATA%\fxck-bot` (Windows) or `~/.config/fxck-bot` (ma
 
 1. Register a GitHub App using the permissions in [Register a GitHub App](#register-a-github-app).
 2. Copy `.env.example` to `.env`, fill in the required values, and place the app key at `./github-app.pem`.
-3. Run `docker compose up -d`.
+3. Run `docker compose pull && docker compose up -d` to use the published image, or `docker compose up -d --build` to build this checkout. See [Releases and updates](docs/releases.md).
 4. Put an HTTPS reverse proxy in front of `127.0.0.1:3000` and configure the app webhook as `https://<host>/webhook`.
 5. Install the app on a sandbox repository and open a test pull request.
 

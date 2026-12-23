@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Discord replies in English or Spanish, following each user's Discord language. GitHub reviews stay in English.
 - Evidence-based review comments with a verification pass before publication.
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
+- Tagged releases publish a Docker image on GHCR and binaries for Linux, macOS and Windows with checksums.
 - `/ready` readiness check, separate from the `/health` liveness check.
 
 ### Security

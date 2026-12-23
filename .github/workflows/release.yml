@@ -2,26 +2,64 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  VERSION: ${{ github.ref_name }}
+
 jobs:
-  build:
+  draft:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag matches Cargo.toml
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$crate" != "$VERSION" ]; then
+            echo "::error::Tag $VERSION does not match Cargo.toml version $crate"
+            exit 1
+          fi
+      - name: Take the notes from CHANGELOG.md
+        run: |
+          awk -v v="${VERSION#v}" '
+            /^## \[/ { if (found) exit; found = index($0, "## [" v "]") == 1; next }
+            found
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for ${VERSION#v}"
+            exit 1
+          fi
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION" --draft --verify-tag --title "$VERSION" --notes-file notes.md
+
+  binaries:
+    needs: draft
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-          - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", run: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", run: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", run: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: "", run: false }
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     env:
       TARGET: ${{ matrix.target }}
       EXT: ${{ matrix.ext }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
@@ -29,14 +67,74 @@ jobs:
           toolchain: 1.88.0
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target "$TARGET"
-        shell: bash
-      - name: Add the file to a draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Name and hash the file
         run: |
           file="fxck-bot-$TARGET$EXT"
           cp "target/$TARGET/release/fxck-bot$EXT" "$file"
-          # Another target may have created the draft first.
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes || gh release view "$GITHUB_REF_NAME" > /dev/null
-          gh release upload "$GITHUB_REF_NAME" "$file" --clobber
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$file" > "$file.sha256"
+          else
+            shasum -a 256 "$file" > "$file.sha256"
+          fi
+          echo "FILE=$file" >> "$GITHUB_ENV"
+      - name: Check it starts
+        if: matrix.run
+        run: |
+          # Without configuration or setup page it must stop at the first missing setting.
+          out="$(cd "$RUNNER_TEMP" && env -u GITHUB_WEBHOOK_SECRET DASHBOARD_ENABLED=false "$GITHUB_WORKSPACE/$FILE" 2>&1 || true)"
+          echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$VERSION" "$FILE" "$FILE.sha256"
+
+  image:
+    needs: draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build, check and push the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=${VERSION#v}" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            -t "$image:${VERSION#v}" .
+          out="$(docker run --rm -e DASHBOARD_ENABLED=false "$image:${VERSION#v}" 2>&1 || true)"
+          echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:${VERSION#v}"
+
+  publish:
+    needs: [binaries, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Check the archives against their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --dir assets
+          cd assets
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release upload "$VERSION" SHA256SUMS --repo "$GITHUB_REPOSITORY"
+      - name: Point latest at this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:latest" "$image:${VERSION#v}"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$VERSION" --draft=false --latest --repo "$GITHUB_REPOSITORY"

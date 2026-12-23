@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 use crate::card::{Card, Tone};
+use crate::lang::{Lang, Text};
 use crate::review::PrRef;
 
 const KEPT_RESULTS: usize = 5;
@@ -34,13 +35,18 @@ impl Stage {
     }
 
     /// What is happening, for lists with one line per review.
-    pub fn doing(self) -> String {
-        match self {
-            Self::Reading => "reading the pull request".into(),
-            Self::Reviewing => "looking for problems".into(),
-            Self::Checking(1) => "trying to refute 1 finding".into(),
-            Self::Checking(n) => format!("trying to refute {n} findings"),
-            Self::Publishing => "publishing on GitHub".into(),
+    pub fn doing(self, lang: Lang) -> String {
+        match (self, lang) {
+            (Self::Reading, Lang::En) => "reading the pull request".into(),
+            (Self::Reading, Lang::Es) => "leyendo el pull request".into(),
+            (Self::Reviewing, Lang::En) => "looking for problems".into(),
+            (Self::Reviewing, Lang::Es) => "buscando problemas".into(),
+            (Self::Checking(1), Lang::En) => "trying to refute 1 finding".into(),
+            (Self::Checking(1), Lang::Es) => "intentando refutar 1 hallazgo".into(),
+            (Self::Checking(n), Lang::En) => format!("trying to refute {n} findings"),
+            (Self::Checking(n), Lang::Es) => format!("intentando refutar {n} hallazgos"),
+            (Self::Publishing, Lang::En) => "publishing on GitHub".into(),
+            (Self::Publishing, Lang::Es) => "publicando en GitHub".into(),
         }
     }
 }
@@ -60,7 +66,7 @@ pub struct Finished {
     agent: String,
     pr: PrRef,
     /// Finding counts and review URL, or why it failed.
-    result: Result<(String, String), String>,
+    result: Result<(Text, String), Text>,
     at: i64,
 }
 
@@ -118,45 +124,68 @@ impl Activity {
         }
     }
 
-    pub fn card(&self, agents: &[String]) -> Card {
+    pub fn card(&self, agents: &[String], lang: Lang) -> Card {
         let state = self.snapshot();
-        let mut text = format!("Online since <t:{}:R>\n", self.started_at);
+        let t = |en, es| lang.pick(en, es);
+        let mut text = format!(
+            "{} <t:{}:R>\n",
+            t("Online since", "En línea desde"),
+            self.started_at
+        );
         let agents = if agents.is_empty() {
-            "none configured".into()
+            t("none configured", "ninguno configurado").into()
         } else {
             agents.join(", ")
         };
-        let _ = write!(text, "Review agents: {agents}\n\n**Reviewing now**\n");
+        let _ = write!(
+            text,
+            "{}: {agents}\n\n**{}**\n",
+            t("Review agents", "Agentes de review"),
+            t("Reviewing now", "Revisando ahora")
+        );
         if state.running.is_empty() {
-            text.push_str("Nothing running.\n");
+            text.push_str(t("Nothing running.\n", "Nada en curso.\n"));
         }
         for r in &state.running {
             let _ = writeln!(
                 text,
-                "⏳ {}#{} · **{}** is {} · started <t:{}:R>",
+                "⏳ {}#{} · **{}** {} {} · {} <t:{}:R>",
                 r.pr.repo,
                 r.pr.number,
                 r.agent,
-                r.stage.doing(),
+                t("is", "está"),
+                r.stage.doing(lang),
+                t("started", "empezó"),
                 r.since
             );
         }
-        text.push_str("\n**Latest reviews**\n");
+        let _ = write!(text, "\n**{}**\n", t("Latest reviews", "Últimas reviews"));
         if state.finished.is_empty() {
-            text.push_str("None since the bot started.\n");
+            text.push_str(t(
+                "None since the bot started.\n",
+                "Ninguna desde que arrancó el bot.\n",
+            ));
         }
         for f in &state.finished {
             let name = format!("{}#{}", f.pr.repo, f.pr.number);
             let _ = match &f.result {
                 Ok((counts, url)) => writeln!(
                     text,
-                    "✅ [{name}]({url}) · **{}** · {counts} · <t:{}:R>",
-                    f.agent, f.at
+                    "✅ [{name}]({url}) · **{}** · {} · <t:{}:R>",
+                    f.agent,
+                    counts.get(lang),
+                    f.at
                 ),
-                Err(why) => writeln!(text, "❌ {name} · **{}** · {why} · <t:{}:R>", f.agent, f.at),
+                Err(why) => writeln!(
+                    text,
+                    "❌ {name} · **{}** · {} · <t:{}:R>",
+                    f.agent,
+                    why.get(lang),
+                    f.at
+                ),
             };
         }
-        Card::new(Tone::Info, "Bot status", text)
+        Card::new(Tone::Info, t("Bot status", "Estado del bot"), text)
     }
 }
 
@@ -179,7 +208,7 @@ impl Job {
         });
     }
 
-    pub fn finish(self, result: Result<(String, String), String>) {
+    pub fn finish(self, result: Result<(Text, String), Text>) {
         self.activity.state.send_modify(|s| {
             if let Some(i) = s.running.iter().position(|r| r.id == self.id) {
                 let Running { agent, pr, .. } = s.running.remove(i);
@@ -229,7 +258,7 @@ mod tests {
         first.stage(Stage::Checking(2));
         let running = activity.snapshot().running;
         assert_eq!((running.len(), running[0].stage), (2, Stage::Checking(2)));
-        first.finish(Ok(("1 major".into(), "https://x/1".into())));
+        first.finish(Ok((Text::new("1 major", "1 mayor"), "https://x/1".into())));
         drop(second);
         let state = activity.snapshot();
         assert!(state.running.is_empty());
@@ -240,7 +269,9 @@ mod tests {
     fn only_the_latest_results_are_kept() {
         let activity = Activity::new();
         for n in 1..=7 {
-            activity.start("codex", &pr(n)).finish(Err("why".into()));
+            activity
+                .start("codex", &pr(n))
+                .finish(Err(Text::new("why", "por qué")));
         }
         let kept: Vec<_> = activity.snapshot().finished;
         let numbers: Vec<_> = kept.iter().map(|f| f.pr.number).collect();
@@ -263,23 +294,34 @@ mod tests {
     #[test]
     fn the_status_card_shows_running_and_finished_reviews() {
         let activity = Activity::new();
-        let text = activity.card(&[]).text;
+        let text = activity.card(&[], Lang::En).text;
         assert!(text.contains("none configured") && text.contains("Nothing running."));
         assert!(text.contains("None since the bot started."));
 
         let done = activity.start("claude", &pr(1));
-        done.finish(Ok(("1 major".into(), "https://x/1".into())));
+        done.finish(Ok((Text::new("1 major", "1 mayor"), "https://x/1".into())));
         activity
             .start("agy", &pr(2))
-            .finish(Err("No quota.".into()));
+            .finish(Err(Text::new("No quota.", "Sin cuota.")));
         let job = activity.start("codex", &pr(3));
         job.stage(Stage::Checking(1));
-        let text = activity.card(&["claude".into(), "codex".into()]).text;
+        let agents = ["claude".to_owned(), "codex".to_owned()];
+        let text = activity.card(&agents, Lang::En).text;
         for expected in [
             "Review agents: claude, codex\n",
             "⏳ o/r#3 · **codex** is trying to refute 1 finding · started <t:",
             "✅ [o/r#1](https://x/1) · **claude** · 1 major · <t:",
             "❌ o/r#2 · **agy** · No quota. · <t:",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+
+        let text = activity.card(&agents, Lang::Es).text;
+        for expected in [
+            "Agentes de review: claude, codex\n",
+            "⏳ o/r#3 · **codex** está intentando refutar 1 hallazgo · empezó <t:",
+            "✅ [o/r#1](https://x/1) · **claude** · 1 mayor · <t:",
+            "❌ o/r#2 · **agy** · Sin cuota. · <t:",
         ] {
             assert!(text.contains(expected), "{expected}\n{text}");
         }

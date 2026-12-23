@@ -15,6 +15,7 @@ use crate::card::{Card, Tone};
 use crate::diff::{NumberedDiff, Place};
 use crate::failure::{self, Failure};
 use crate::github_api::check_repo;
+use crate::lang::{Lang, Text};
 use crate::open_prs::plain;
 use crate::ports::{
     Agent, Event, FoundProblem, InstallationTokens, Installations, LineComment, NewReview,
@@ -76,10 +77,21 @@ enum Severity {
 
 impl Severity {
     fn name(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::Major => "major",
-            Self::Minor => "minor",
+        self.named(Lang::En, 1)
+    }
+
+    /// Lowercase, as in "2 critical" or "2 críticos".
+    fn named(self, lang: Lang, n: usize) -> &'static str {
+        match (self, lang, n) {
+            (Self::Critical, Lang::En, _) => "critical",
+            (Self::Major, Lang::En, _) => "major",
+            (Self::Minor, Lang::En, _) => "minor",
+            (Self::Critical, Lang::Es, 1) => "crítico",
+            (Self::Critical, Lang::Es, _) => "críticos",
+            (Self::Major, Lang::Es, 1) => "mayor",
+            (Self::Major, Lang::Es, _) => "mayores",
+            (Self::Minor, Lang::Es, 1) => "menor",
+            (Self::Minor, Lang::Es, _) => "menores",
         }
     }
 
@@ -244,16 +256,21 @@ fn inert(text: &str) -> String {
     out
 }
 
-/// "1 critical, 2 minor", or "no problems found".
+/// "1 critical, 2 minor", or "no problems found". GitHub always gets English.
 fn counts(findings: &[Finding]) -> String {
+    counts_in(findings, Lang::En)
+}
+
+fn counts_in(findings: &[Finding], lang: Lang) -> String {
     let parts: Vec<_> = [Severity::Critical, Severity::Major, Severity::Minor]
         .into_iter()
         .map(|s| (findings.iter().filter(|f| f.severity == s).count(), s))
         .filter(|(n, _)| *n > 0)
-        .map(|(n, s)| format!("{n} {}", s.name()))
+        .map(|(n, s)| format!("{n} {}", s.named(lang, n)))
         .collect();
     if parts.is_empty() {
-        "no problems found".into()
+        lang.pick("no problems found", "no se encontraron problemas")
+            .into()
     } else {
         parts.join(", ")
     }
@@ -377,6 +394,31 @@ pub enum ReviewError {
 }
 
 impl ReviewError {
+    /// What the Discord user reads.
+    pub fn text(&self, lang: Lang) -> String {
+        match (self, lang) {
+            (_, Lang::En) => self.to_string(),
+            (Self::UnknownAgent, Lang::Es) => "Ese agente no está configurado.".into(),
+            (Self::Busy, Lang::Es) => {
+                "Ya hay dos reviews en curso. Vuelve a intentarlo en unos minutos.".into()
+            }
+            (Self::NotInstalled, Lang::Es) => {
+                "La GitHub App no está instalada en ese repositorio. Instálala allí primero.".into()
+            }
+            (Self::NotFound, Lang::Es) => "Ese pull request no existe.".into(),
+            (Self::EmptyDiff, Lang::Es) => {
+                "Ese pull request no tiene cambios de texto que revisar.".into()
+            }
+            (Self::Agent(err), Lang::Es) => format!(
+                "El agente no pudo terminar: {} No se publicó nada.",
+                agent_failure_es(&err.0)
+            ),
+            (Self::Github(_), Lang::Es) => {
+                "GitHub no aceptó una petición. Revisa los logs del bot.".into()
+            }
+        }
+    }
+
     /// What the history keeps about it.
     fn failure(&self) -> Failure {
         match self {
@@ -386,6 +428,30 @@ impl ReviewError {
             Self::UnknownAgent | Self::Busy => failure::UNKNOWN,
             Self::Agent(err) | Self::Github(err) => Failure::of(None, &err.0),
         }
+    }
+}
+
+/// Why an agent stopped, for Spanish readers. The adapters' own messages are English.
+fn agent_failure_es(message: &str) -> &'static str {
+    if message.contains("access denied") {
+        return "El proveedor negó el acceso. Revisa a qué modelos tiene acceso la cuenta.";
+    }
+    if message.contains("unavailable") {
+        return "El proveedor no está disponible. Reinténtalo más tarde.";
+    }
+    match Failure::of(None, message).kind {
+        "anthropic_auth" => "Anthropic rechazó la API key. Revisa ANTHROPIC_API_KEY.",
+        "anthropic_rate" | "agent_rate" => {
+            "El proveedor limitó las peticiones. Espera unos minutos y reinténtalo."
+        }
+        "anthropic_down" => "Anthropic no respondió. Reinténtalo más tarde.",
+        "anthropic_refused" => "Anthropic no aceptó la petición. Revisa el modelo y el crédito.",
+        "model_reply" => "No se pudo usar la respuesta del modelo. Reinténtalo.",
+        "agent_auth" => "El agente necesita iniciar sesión con el usuario que corre el bot.",
+        "quota" => "El agente se quedó sin cuota. Espera a que se renueve o usa otro agente.",
+        "agent_timeout" => "El agente tardó demasiado. Reinténtalo o usa otro agente.",
+        "agent_missing" => "El agente no pudo arrancar. Revisa que su comando esté instalado.",
+        _ => "El agente se detuvo antes de terminar. Revisa los logs del bot.",
     }
 }
 
@@ -453,7 +519,8 @@ fn took(seconds: i64) -> String {
 }
 
 impl Reviewed {
-    pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64) -> Card {
+    pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64, lang: Lang) -> Card {
+        let t = |en, es| lang.pick(en, es);
         let worst = self.findings.iter().map(|f| f.severity).min();
         let tone = match worst {
             Some(Severity::Critical) => Tone::Bad,
@@ -461,7 +528,11 @@ impl Reviewed {
             Some(Severity::Minor) => Tone::Notice,
             None => Tone::Good,
         };
-        let mut text = format!("**{agent}** finished: {}\n\n", counts(&self.findings));
+        let mut text = format!(
+            "**{agent}** {}: {}\n\n",
+            t("finished", "terminó"),
+            counts_in(&self.findings, lang)
+        );
         for f in self.findings.iter().take(CHAT_FINDINGS) {
             let mark = match f.severity {
                 Severity::Critical => "🔴",
@@ -471,36 +542,48 @@ impl Reviewed {
             let _ = writeln!(
                 text,
                 "{mark} **{}** · {}\n-# {}",
-                f.severity.name(),
+                f.severity.named(lang, 1),
                 plain(&f.title),
                 plain(&f.location())
             );
         }
         if self.findings.len() > CHAT_FINDINGS {
             let more = self.findings.len() - CHAT_FINDINGS;
-            let _ = writeln!(text, "…and {more} more in the review");
+            let _ = writeln!(
+                text,
+                "{} {more} {}",
+                t("…and", "…y"),
+                t("more in the review", "más en la review")
+            );
         }
-        let mut footer = format!("Took {}", took(seconds));
+        let mut footer = format!("{} {}", t("Took", "Tardó"), took(seconds));
         if self.discarded > 0 {
-            let _ = write!(footer, " · {} discarded without proof", self.discarded);
+            let discarded = t("discarded without proof", "descartados sin prueba");
+            let _ = write!(footer, " · {} {discarded}", self.discarded);
         }
-        Card::new(tone, format!("Review of {}#{}", pr.repo, pr.number), text)
+        let title = format!("{} {}#{}", t("Review of", "Review de"), pr.repo, pr.number);
+        Card::new(tone, title, text)
             .footer(footer)
-            .link("Open the review", &self.url)
+            .link(t("Open the review", "Abrir la review"), &self.url)
     }
 }
 
 /// A checklist of the steps, redrawn as the review advances.
-pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card {
+pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64, lang: Lang) -> Card {
+    let t = |en, es| lang.pick(en, es);
     let check = match stage {
-        Stage::Checking(_) => stage.doing(),
-        _ => "trying to refute the findings".into(),
+        Stage::Checking(_) => stage.doing(lang),
+        _ => t(
+            "trying to refute the findings",
+            "intentando refutar los hallazgos",
+        )
+        .into(),
     };
     let steps = [
-        (0, Stage::Reading.doing()),
-        (1, Stage::Reviewing.doing()),
+        (0, Stage::Reading.doing(lang)),
+        (1, Stage::Reviewing.doing(lang)),
         (2, check),
-        (3, Stage::Publishing.doing()),
+        (3, Stage::Publishing.doing(lang)),
     ];
     let now = match stage {
         Stage::Reading => 0,
@@ -508,7 +591,7 @@ pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card 
         Stage::Checking(_) => 2,
         Stage::Publishing => 3,
     };
-    let mut text = format!("**{agent}** started <t:{since}:R>\n\n");
+    let mut text = format!("**{agent}** {} <t:{since}:R>\n\n", t("started", "empezó"));
     for (step, doing) in steps {
         let mut letters = doing.chars();
         let first = letters.next().map(|c| c.to_ascii_uppercase());
@@ -519,13 +602,15 @@ pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card 
             Ordering::Greater => writeln!(text, "▫️ {name}"),
         };
     }
-    let title = format!("Reviewing {}#{}", pr.repo, pr.number);
-    Card::new(Tone::Info, title, text).footer("This can take a few minutes")
+    let title = format!("{} {}#{}", t("Reviewing", "Revisando"), pr.repo, pr.number);
+    let footer = t("This can take a few minutes", "Puede tardar unos minutos");
+    Card::new(Tone::Info, title, text).footer(footer)
 }
 
-pub fn failed_card(pr: &PrRef, err: &ReviewError) -> Card {
-    let title = format!("Could not review {}#{}", pr.repo, pr.number);
-    Card::new(Tone::Bad, title, err.to_string())
+pub fn failed_card(pr: &PrRef, err: &ReviewError, lang: Lang) -> Card {
+    let could_not = lang.pick("Could not review", "No se pudo revisar");
+    let title = format!("{could_not} {}#{}", pr.repo, pr.number);
+    Card::new(Tone::Bad, title, err.text(lang))
 }
 
 /// Name and command line of each agent, from a JSON object.
@@ -733,8 +818,11 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
         let result = self.run(agent, model.as_ref(), pr, &stage).await;
         trail.finish(&result);
         job.finish(match &result {
-            Ok(done) => Ok((counts(&done.findings), done.url.clone())),
-            Err(err) => Err(err.to_string()),
+            Ok(done) => Ok((
+                Text::new(counts(&done.findings), counts_in(&done.findings, Lang::Es)),
+                done.url.clone(),
+            )),
+            Err(err) => Err(Text::new(err.text(Lang::En), err.text(Lang::Es))),
         });
         result
     }
@@ -995,7 +1083,7 @@ mod tests {
             findings: vec![finding(Severity::Critical, "Bad *thing*")],
             discarded: 2,
         };
-        let card = done.card("codex", &pr(), 75);
+        let card = done.card("codex", &pr(), 75, Lang::En);
         assert_eq!(
             (card.tone, card.title.as_str()),
             (Tone::Bad, "Review of o/r#2")
@@ -1008,26 +1096,76 @@ mod tests {
         assert_eq!(card.buttons.len(), 1);
 
         done.findings = vec![finding(Severity::Minor, "t"); 10];
-        let card = done.card("codex", &pr(), 5);
+        let card = done.card("codex", &pr(), 5, Lang::En);
         assert_eq!(card.tone, Tone::Notice);
         assert!(card.text.ends_with("\n…and 2 more in the review\n"));
 
         done.findings.clear();
         done.discarded = 0;
-        let card = done.card("codex", &pr(), 5);
+        let card = done.card("codex", &pr(), 5, Lang::En);
         assert_eq!((card.tone, card.footer.as_str()), (Tone::Good, "Took 5 s"));
         assert!(card.text.contains("no problems found"));
     }
 
     #[test]
     fn the_progress_card_marks_done_current_and_next_steps() {
-        let text = |stage| progress_card("agy", &pr(), stage, 9).text;
+        let text = |stage| progress_card("agy", &pr(), stage, 9, Lang::En).text;
         assert_eq!(
             text(Stage::Checking(3)),
             "**agy** started <t:9:R>\n\n✅ Reading the pull request\n✅ Looking for problems\n\
              ⏳ **Trying to refute 3 findings**\n▫️ Publishing on GitHub\n"
         );
         assert!(text(Stage::Reading).contains("⏳ **Reading the pull request**\n▫️ Looking"));
+    }
+
+    #[test]
+    fn discord_cards_speak_spanish_but_github_reviews_stay_in_english() {
+        let progress = progress_card("agy", &pr(), Stage::Checking(3), 9, Lang::Es);
+        assert_eq!(progress.title, "Revisando o/r#2");
+        assert_eq!(
+            progress.text,
+            "**agy** empezó <t:9:R>\n\n✅ Leyendo el pull request\n✅ Buscando problemas\n\
+             ⏳ **Intentando refutar 3 hallazgos**\n▫️ Publicando en GitHub\n"
+        );
+
+        let done = Reviewed {
+            url: "https://x/review".into(),
+            findings: vec![finding(Severity::Critical, "t"); 2],
+            discarded: 1,
+        };
+        let card = done.card("codex", &pr(), 75, Lang::Es);
+        assert_eq!(card.title, "Review de o/r#2");
+        assert!(
+            card.text
+                .starts_with("**codex** terminó: 2 críticos\n\n🔴 **crítico** · t")
+        );
+        assert_eq!(card.footer, "Tardó 1 min 15 s · 1 descartados sin prueba");
+
+        let quota = ReviewError::Agent(PortError(crate::acp::QUOTA_EXHAUSTED.into()));
+        assert_eq!(
+            quota.text(Lang::Es),
+            "El agente no pudo terminar: El agente se quedó sin cuota. \
+             Espera a que se renueve o usa otro agente. No se publicó nada."
+        );
+
+        let denied = ReviewError::Agent(PortError(
+            "ACP provider access denied; check the account's model access".into(),
+        ));
+        assert!(
+            denied
+                .text(Lang::Es)
+                .contains("Revisa a qué modelos tiene acceso")
+        );
+
+        let failed = failed_card(&pr(), &ReviewError::NotFound, Lang::Es);
+        assert_eq!(failed.text, "Ese pull request no existe.");
+        assert_eq!(
+            failed_card(&pr(), &ReviewError::NotFound, Lang::En).text,
+            "That pull request does not exist."
+        );
+
+        let review = draft(vec![finding(Severity::Critical, "t")], false, true);
+        assert!(review.body.contains("**Findings:** 1 critical"));
     }
 
     // ---- Service ----

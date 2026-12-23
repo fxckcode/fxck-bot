@@ -172,8 +172,16 @@ async fn check_version(http: &reqwest::Client, url: &str, current: &str) -> Vers
 }
 
 fn is_newer(latest: &str, current: &str) -> Option<bool> {
-    let parts = |text: &str| -> Option<Vec<u64>> {
-        text.split('.').map(|part| part.parse().ok()).collect()
+    let parts = |text: &str| -> Option<[u64; 3]> {
+        let mut parts = text.splitn(3, '.');
+        let mut next = || {
+            let part = parts.next()?;
+            if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        Some([next()?, next()?, next()?])
     };
     Some(parts(latest)? > parts(current)?)
 }
@@ -193,6 +201,14 @@ mod tests {
         assert_eq!(is_newer("0.9.3", "0.9.3"), Some(false));
         assert_eq!(is_newer("0.10.0-beta", "0.9.3"), None);
         assert_eq!(is_newer("<script>", "0.9.3"), None);
+    }
+
+    #[test]
+    fn both_versions_need_three_numeric_parts() {
+        for invalid in ["0.1", "0.1.0.0", "0.1.", "0.1.+0"] {
+            assert_eq!(is_newer(invalid, "0.1.0"), None, "{invalid}");
+            assert_eq!(is_newer("0.1.0", invalid), None, "{invalid}");
+        }
     }
 
     #[tokio::test]

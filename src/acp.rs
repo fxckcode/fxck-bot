@@ -36,9 +36,8 @@ impl AcpAgent {
     ) -> Result<String, PortError> {
         let workspace =
             tempfile::tempdir().map_err(|_| PortError("could not create ACP workspace".into()))?;
-        let cwd = workspace
-            .path()
-            .canonicalize()
+        // Plain `canonicalize` gives `\\?\C:\...` on Windows, which agents do not see as their cwd.
+        let cwd = dunce::canonicalize(workspace.path())
             .map_err(|_| PortError("could not resolve ACP workspace".into()))?;
         let mut command = Command::new(&self.command);
         command
@@ -339,6 +338,10 @@ fn rpc_error(method: &str, error: &Value) -> PortError {
     PortError(message.into())
 }
 
+/// The interpreter for the fake agent in tests. Windows has no `python3` outside the Store.
+#[cfg(test)]
+pub(crate) const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,7 +368,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("status");
             let agent = AcpAgent::new(
-                "python3".into(),
+                PYTHON.into(),
                 vec![
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
                     scenario.into(),

@@ -365,7 +365,7 @@ mod tests {
             tokens: Arc::new(FakeTokens),
             api,
             summarizer: Arc::new(AcpAgent::new(
-                "python3".into(),
+                crate::acp::PYTHON.into(),
                 vec![
                     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
                     scenario.into(),

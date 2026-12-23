@@ -72,19 +72,53 @@ impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
     }
 }
 
+impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
+    async fn installation_prs(&self, installation: i64) -> Result<Vec<RepoPrs>, PortError> {
+        let token = self.app.token(installation).await?;
+        let mut repos = Vec::new();
+        for ids in self.repository_ids(&token).await?.chunks(REPOS_PER_QUERY) {
+            repos.extend(self.query(&token, ids).await?);
+        }
+        Ok(repos)
+    }
+}
+
+fn tidy(mut repos: Vec<RepoPrs>) -> Vec<RepoPrs> {
+    repos.retain(|r| r.total > 0);
+    repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+    repos
+}
+
 #[async_trait]
 impl<A: Installations + InstallationTokens> OpenPrSource for GithubOpenPrs<A> {
     async fn open_prs(&self) -> Result<Vec<RepoPrs>, PortError> {
         let mut repos = Vec::new();
         for installation in self.app.installation_ids().await? {
-            let token = self.app.token(installation).await?;
-            for ids in self.repository_ids(&token).await?.chunks(REPOS_PER_QUERY) {
-                repos.extend(self.query(&token, ids).await?);
+            repos.extend(self.installation_prs(installation).await?);
+        }
+        Ok(tidy(repos))
+    }
+
+    async fn readable_prs(&self) -> Result<Option<(Vec<RepoPrs>, usize)>, PortError> {
+        let installations = self.app.installation_ids().await?;
+        if installations.is_empty() {
+            return Ok(None);
+        }
+        let (mut repos, mut failed, mut last) = (Vec::new(), 0, None);
+        for installation in &installations {
+            match self.installation_prs(*installation).await {
+                Ok(found) => repos.extend(found),
+                Err(err) => {
+                    tracing::warn!(installation, %err, "open pull requests not read");
+                    failed += 1;
+                    last = Some(err);
+                }
             }
         }
-        repos.retain(|r| r.total > 0);
-        repos.sort_by(|a, b| a.repo.cmp(&b.repo));
-        Ok(repos)
+        match last {
+            Some(err) if failed == installations.len() => Err(err),
+            _ => Ok(Some((tidy(repos), failed))),
+        }
     }
 }
 

@@ -5,3 +5,4 @@ target/
 .atl/
 Dockerfile*
 docker-compose.override.yml
+*.sqlite*

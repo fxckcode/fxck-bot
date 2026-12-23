@@ -11,7 +11,7 @@ use axum::{
 };
 
 use crate::{
-    ports::{DeliveryStore, Job},
+    ports::{DeliveryStore, Event, Job, Recorder},
     signature,
 };
 
@@ -22,6 +22,7 @@ const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 pub struct AppState {
     pub secret: Arc<[u8]>,
     pub store: Arc<dyn DeliveryStore>,
+    pub history: Arc<dyn Recorder>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -65,14 +66,21 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
         event: event.to_owned(),
         payload: body.to_vec(),
     };
-    match state.store.enqueue_once(job).await {
-        Ok(true) => StatusCode::ACCEPTED,
+    match state.store.enqueue_once(job.clone()).await {
+        Ok(true) => {
+            state.history.record(Event::Received(job));
+            StatusCode::ACCEPTED
+        }
         Ok(false) => {
             tracing::info!(delivery_id, "duplicate delivery ignored");
+            state.history.record(Event::Duplicate {
+                id: job.delivery_id,
+            });
             StatusCode::ACCEPTED
         }
         Err(err) => {
             tracing::error!(%err, delivery_id, "webhook intake failed");
+            state.history.record(Event::Refused);
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
@@ -81,7 +89,10 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{memory::InMemoryQueue, ports::PortError};
+    use crate::{
+        memory::InMemoryQueue,
+        ports::{NoHistory, PortError},
+    };
     use async_trait::async_trait;
     use axum::{body::Body, http::Request};
     use hmac::{Hmac, KeyInit, Mac};
@@ -111,6 +122,7 @@ mod tests {
         let state = AppState {
             secret: Arc::from(SECRET),
             store: queue.clone(),
+            history: Arc::new(NoHistory),
         };
         (router(state), queue)
     }
@@ -203,6 +215,7 @@ mod tests {
         let app = router(AppState {
             secret: Arc::from(SECRET),
             store: Arc::new(Unavailable),
+            history: Arc::new(NoHistory),
         });
         let body = b"{}";
         let res = app

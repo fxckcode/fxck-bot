@@ -20,7 +20,9 @@ use redis::{AsyncCommands, Script, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::ports::{DeliveryStore, Job, JobQueue, Lease, PortError, RetryOutcome};
+use crate::ports::{
+    DeliveryStore, Job, JobQueue, Lease, PortError, QueueAdmin, QueueCounts, Requeued, RetryOutcome,
+};
 
 /// How often an idle `reserve` looks again. Polling avoids tying a blocking command's
 /// timeout to the connection's response timeout.
@@ -71,6 +73,34 @@ const RECOVER: &str = r#"
 local n = 0
 while redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT') do n = n + 1 end
 return n
+"#;
+
+// KEYS: dead, queue, processing, delayed, delivery mark
+// ARGV: how the job's envelope starts, seconds to remember the delivery
+// Returns 1 when queued, 2 when it is already in flight, 0 when it is not dead.
+// An envelope starts with its ID and ends with its attempt, so the payload between them,
+// which is untrusted, is never searched.
+const REQUEUE_DEAD: &str = r#"
+local function is(raw) return string.sub(raw, 1, #ARGV[1]) == ARGV[1] end
+for _, key in ipairs({KEYS[2], KEYS[3]}) do
+  for _, raw in ipairs(redis.call('LRANGE', key, 0, -1)) do
+    if is(raw) then return 2 end
+  end
+end
+for _, raw in ipairs(redis.call('ZRANGE', KEYS[4], 0, -1)) do
+  if is(raw) then return 2 end
+end
+local found
+for _, raw in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+  if is(raw) then found = raw end
+end
+if not found then return 0 end
+local fresh, replaced = string.gsub(found, '"attempt":%d+}$', '"attempt":1}')
+if replaced ~= 1 then return 0 end
+redis.call('LREM', KEYS[1], 0, found)
+redis.call('RPUSH', KEYS[2], fresh)
+redis.call('SET', KEYS[5], 1, 'EX', ARGV[2])
+return 1
 "#;
 
 fn err(e: redis::RedisError) -> PortError {
@@ -287,6 +317,52 @@ impl DeliveryStore for RedisQueue {
         let mut conn = self.conn.clone();
         let _: u64 = conn.del(self.delivery_key(id)).await.map_err(err)?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl QueueAdmin for RedisQueue {
+    async fn counts(&self) -> Result<QueueCounts, PortError> {
+        let mut conn = self.conn.clone();
+        let (queued, in_flight, delayed, dead) = redis::pipe()
+            .llen(self.key("queue"))
+            .llen(self.key("processing"))
+            .zcard(self.key("delayed"))
+            .llen(self.key("dead"))
+            .query_async(&mut conn)
+            .await
+            .map_err(err)?;
+        Ok(QueueCounts {
+            queued,
+            in_flight,
+            delayed,
+            dead,
+        })
+    }
+
+    async fn requeue_dead(&self, id: &str) -> Result<Requeued, PortError> {
+        let start = format!("{{\"delivery_id\":{},", serde_json::Value::from(id));
+        let mut conn = self.conn.clone();
+        let outcome: i64 = Script::new(REQUEUE_DEAD)
+            .key(self.key("dead"))
+            .key(self.key("queue"))
+            .key(self.key("processing"))
+            .key(self.key("delayed"))
+            .key(self.delivery_key(id))
+            .arg(start)
+            .arg(DELIVERY_TTL_SECS)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(err)?;
+        Ok(match outcome {
+            1 => Requeued::Queued,
+            2 => Requeued::InFlight,
+            _ => Requeued::NotFound,
+        })
+    }
+
+    async fn dead_jobs(&self) -> Result<Vec<Job>, PortError> {
+        self.dead_letters().await
     }
 }
 
@@ -568,6 +644,65 @@ mod tests {
         assert!(q.enqueue_once(job("x")).await.unwrap());
         assert_eq!(len(&q, "queue").await, 1);
         q.release("x").await.unwrap();
+        cleanup(&q).await;
+    }
+
+    /// Leaves `id` in the dead-letter list.
+    async fn kill(q: &RedisQueue, id: &str) {
+        q.enqueue(job(id)).await.unwrap();
+        let lease = q.reserve(SHORT).await.unwrap().unwrap();
+        let outcome = q.retry(&lease, Duration::ZERO).await.unwrap();
+        assert_eq!(outcome, RetryOutcome::DeadLettered);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs REDIS_URL"]
+    async fn a_dead_job_goes_back_to_the_queue_with_new_attempts() {
+        let (q, _) = queue("requeue", 1).await;
+        kill(&q, "d1").await;
+        kill(&q, "d2").await;
+        assert_eq!(q.requeue_dead("d").await.unwrap(), Requeued::NotFound);
+        assert_eq!(q.requeue_dead("d1").await.unwrap(), Requeued::Queued);
+        assert_eq!(q.requeue_dead("d1").await.unwrap(), Requeued::InFlight);
+        let counts = q.counts().await.unwrap();
+        assert_eq!((counts.queued, counts.dead), (1, 1));
+        let lease = q.reserve(SHORT).await.unwrap().unwrap();
+        assert_eq!((lease.job.clone(), lease.attempt), (job("d1"), 1));
+        assert_eq!(q.requeue_dead("d1").await.unwrap(), Requeued::InFlight);
+        assert!(
+            !q.enqueue_once(job("d1")).await.unwrap(),
+            "still deduplicated"
+        );
+        q.release("d1").await.unwrap();
+        cleanup(&q).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs REDIS_URL"]
+    async fn concurrent_retries_queue_one_job() {
+        let (q, _) = queue("requeue-race", 1).await;
+        kill(&q, "same").await;
+        let results = futures::future::join_all((0..10).map(|_| q.requeue_dead("same"))).await;
+        let queued = results.into_iter().map(Result::unwrap);
+        assert_eq!(queued.filter(|r| *r == Requeued::Queued).count(), 1);
+        assert_eq!(len(&q, "queue").await, 1);
+        q.release("same").await.unwrap();
+        cleanup(&q).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs REDIS_URL"]
+    async fn a_payload_cannot_pass_for_another_job() {
+        let (q, _) = queue("requeue-spoof", 1).await;
+        let mut spoof = job("real");
+        spoof.payload = br#"{"delivery_id":"other","attempt":9}"#.to_vec();
+        q.enqueue(spoof.clone()).await.unwrap();
+        let lease = q.reserve(SHORT).await.unwrap().unwrap();
+        q.retry(&lease, Duration::ZERO).await.unwrap();
+        assert_eq!(q.requeue_dead("other").await.unwrap(), Requeued::NotFound);
+        assert_eq!(q.requeue_dead("real").await.unwrap(), Requeued::Queued);
+        assert_eq!(q.reserve(SHORT).await.unwrap().unwrap().job, spoof);
+        q.release("real").await.unwrap();
         cleanup(&q).await;
     }
 }

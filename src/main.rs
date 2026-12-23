@@ -7,12 +7,17 @@ use fxck_bot::{
     acp::AcpAgent,
     activity::Activity,
     anthropic::AnthropicSummarizer,
+    dashboard::{
+        self, Backend, Dashboard, Sources,
+        settings::{self, public_address, public_command},
+    },
     discord,
     github_api::GithubRest,
     github_auth::{GithubAppSource, TokenCache},
     github_prs::GithubOpenPrs,
+    history::History,
     memory::InMemoryQueue,
-    ports::{Agent, DeliveryStore, JobQueue, Summarizer},
+    ports::{Agent, DeliveryStore, JobQueue, NoHistory, QueueAdmin, Recorder, Summarizer},
     redis_adapters::{self, RedisQueue},
     review::{ReviewService, Reviews, parse_agents},
     runner::{Runner, default_backoff},
@@ -86,8 +91,8 @@ fn review_summarizer(
     match optional_value("REVIEW_BACKEND", env("REVIEW_BACKEND"))?.as_deref() {
         None | Some("api") => Ok(Arc::new(AnthropicSummarizer::new(
             &required_value("ANTHROPIC_API_KEY", env("ANTHROPIC_API_KEY"))?,
-            &env("ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
-            &env("ANTHROPIC_API_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
+            &env("ANTHROPIC_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            &env("ANTHROPIC_API_URL").unwrap_or_else(|_| DEFAULT_ANTHROPIC_API.into()),
         )?)),
         Some("acp") => {
             let (command, args) = acp_launch(&env)?;
@@ -95,6 +100,44 @@ fn review_summarizer(
         }
         Some(_) => anyhow::bail!("REVIEW_BACKEND must be api or acp"),
     }
+}
+
+const DEFAULT_MODEL: &str = "claude-haiku-5-5";
+const DEFAULT_ANTHROPIC_API: &str = "https://api.anthropic.com";
+
+/// What the dashboard may say about the backend chosen by [`review_summarizer`].
+fn backend_info(env: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<Backend> {
+    if env("REVIEW_BACKEND").as_deref() == Ok("acp") {
+        let (command, args) = acp_launch(&env)?;
+        let argv: Vec<_> = std::iter::once(command).chain(args).collect();
+        return Ok(Backend {
+            kind: "acp",
+            name: env("ACP_AGENT").unwrap_or_else(|_| "custom".into()),
+            api_url: String::new(),
+            command: public_command(&argv),
+        });
+    }
+    let url = env("ANTHROPIC_API_URL").unwrap_or_else(|_| DEFAULT_ANTHROPIC_API.into());
+    Ok(Backend {
+        kind: "api",
+        name: env("ANTHROPIC_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+        api_url: public_address(&url),
+        command: String::new(),
+    })
+}
+
+/// Name and public command of each agent in `REVIEW_AGENTS`.
+fn agent_commands(
+    env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<BTreeMap<String, String>> {
+    let json = optional_value("REVIEW_AGENTS", env("REVIEW_AGENTS"))?.unwrap_or_default();
+    if json.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let agents = parse_agents(&json)?.into_iter();
+    Ok(agents
+        .map(|(name, argv)| (name, public_command(&argv)))
+        .collect())
 }
 
 /// Agents offered by `/review`. `None` when reviews are not configured.
@@ -133,6 +176,26 @@ async fn main() -> Result<()> {
         .parse()
         .context("PORT must be a number")?;
     let github_api = env_or("GITHUB_API_URL", "https://api.github.com");
+    let dashboard_config = dashboard::Config::from_env(|name| std::env::var(name), port)?;
+    let backend = backend_info(|name| std::env::var(name))?;
+    let agent_commands = agent_commands(|name| std::env::var(name))?;
+    let redis_url = std::env::var("REDIS_URL").ok();
+    let redis_address = redis_url.as_deref().map(public_address);
+
+    // The bot works without its dashboard: a problem with it is only logged.
+    let dashboard_config = dashboard_config.filter(|config| {
+        if config.is_exposed() {
+            tracing::error!(
+                "the dashboard is off: DASHBOARD_BIND is not localhost, so set DASHBOARD_PASSWORD"
+            );
+        }
+        !config.is_exposed()
+    });
+    let history = dashboard_config.as_ref().and_then(open_history);
+    let recorder: Arc<dyn Recorder> = match &history {
+        Some(history) => history.clone(),
+        None => Arc::new(NoHistory),
+    };
 
     let pem = std::fs::read(&key_path).with_context(|| format!("reading {key_path}"))?;
     let source = GithubAppSource::new(&app_id, &pem, &github_api)?;
@@ -143,31 +206,45 @@ async fn main() -> Result<()> {
         tokens: tokens.clone(),
         api: api.clone(),
         summarizer,
+        history: recorder.clone(),
     });
 
-    let (queue, store): (Arc<dyn JobQueue>, Arc<dyn DeliveryStore>) =
-        match std::env::var("REDIS_URL") {
-            Ok(url) => {
-                let conn = redis_adapters::connect(&url).await?;
-                let queue = RedisQueue::new(conn, REDIS_PREFIX, MAX_ATTEMPTS);
-                // Single consumer process: anything still "in flight" belongs to a crashed run.
-                let recovered = queue.recover_in_flight().await?;
-                tracing::info!(recovered, "using Redis for the queue and delivery dedupe");
-                let queue = Arc::new(queue);
-                (queue.clone(), queue)
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "REDIS_URL not set: in-memory queue, jobs and dedupe state are lost on restart"
-                );
-                let queue = Arc::new(InMemoryQueue::new(MAX_ATTEMPTS));
-                (queue.clone(), queue)
-            }
-        };
+    let (queue, store, admin): (
+        Arc<dyn JobQueue>,
+        Arc<dyn DeliveryStore>,
+        Arc<dyn QueueAdmin>,
+    ) = match redis_url {
+        Some(url) => {
+            let conn = redis_adapters::connect(&url).await?;
+            let queue = RedisQueue::new(conn, REDIS_PREFIX, MAX_ATTEMPTS);
+            // Single consumer process: anything still "in flight" belongs to a crashed run.
+            let recovered = queue.recover_in_flight().await?;
+            tracing::info!(recovered, "using Redis for the queue and delivery dedupe");
+            let queue = Arc::new(queue);
+            (queue.clone(), queue.clone(), queue)
+        }
+        None => {
+            tracing::warn!(
+                "REDIS_URL not set: in-memory queue, jobs and dedupe state are lost on restart"
+            );
+            let queue = Arc::new(InMemoryQueue::new(MAX_ATTEMPTS));
+            (queue.clone(), queue.clone(), queue)
+        }
+    };
     let state = AppState {
         secret: Arc::from(webhook_secret.into_bytes()),
         store: store.clone(),
+        history: recorder.clone(),
     };
+    if let Some(history) = &history {
+        let result = match admin.dead_jobs().await {
+            Ok(dead) => history.reconcile(&dead, redis_address.is_some()),
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = result {
+            tracing::error!("the history may not match the queue: {err:#}");
+        }
+    }
 
     // One signal fans out to the HTTP server and the job runner.
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -184,6 +261,7 @@ async fn main() -> Result<()> {
         queue,
         store,
         handler: worker,
+        history: recorder.clone(),
         concurrency: MAX_CONCURRENT_JOBS,
         backoff: default_backoff,
         poll: Duration::from_secs(1),
@@ -196,16 +274,57 @@ async fn main() -> Result<()> {
     if discord_config.is_none() && agents.is_some() {
         tracing::warn!("REVIEW_AGENTS is set but Discord is not, so nobody can ask for a review");
     }
+    let prs = Arc::new(GithubOpenPrs::new(tokens.clone(), api.clone()));
+    let (connected, discord_state) = watch::channel(false);
+    let dashboard_task = dashboard_config.zip(history).map(|(config, history)| {
+        let sources = Sources {
+            history,
+            queue: admin,
+            installations: tokens.clone(),
+            prs: prs.clone(),
+            discord: discord_config.as_ref().map(|_| discord_state),
+            discord_people: discord_config.as_ref().map_or(0, |c| c.users().len()),
+            webhook_port: port,
+            settings: settings::sections(&settings::Running {
+                app_id: &app_id,
+                bot_login: &bot_login,
+                github_api: &github_api,
+                port,
+                backend: &backend,
+                agents: &agent_commands,
+                discord: discord_config.as_ref(),
+                redis: redis_address.as_deref(),
+                log_filter: &env_or("RUST_LOG", "info"),
+                dashboard: &config,
+            }),
+            redis: redis_address,
+            bot_login,
+            backend,
+            agents: agent_commands,
+        };
+        let (dashboard, stop) = (Dashboard::new(config, sources), stop_rx.clone());
+        tokio::spawn(async move {
+            if let Err(err) = dashboard::serve(dashboard, stop).await {
+                tracing::error!("the dashboard is off: {err:#}");
+            }
+        })
+    });
+
     let discord_task = discord_config.map(|config| {
         let activity = Activity::new();
         let features = discord::Features {
             reviews: agents.map(|agents| {
-                let (tokens, api) = (tokens.clone(), api.clone());
-                Arc::new(ReviewService::new(tokens, api, agents, activity.clone()))
-                    as Arc<dyn Reviews>
+                Arc::new(ReviewService::new(
+                    tokens,
+                    api,
+                    agents,
+                    activity.clone(),
+                    recorder,
+                )) as Arc<dyn Reviews>
             }),
-            prs: Arc::new(GithubOpenPrs::new(tokens, api)),
+            prs,
             activity,
+            connected,
         };
         let shutdown = stopped(stop_rx.clone());
         tokio::spawn(async move {
@@ -224,10 +343,25 @@ async fn main() -> Result<()> {
 
     // HTTP is down; let in-flight jobs finish before exiting.
     runner_task.await?;
-    if let Some(task) = discord_task {
+    for task in [discord_task, dashboard_task].into_iter().flatten() {
         task.await?;
     }
     Ok(())
+}
+
+/// Opens the history file, or keeps it in memory when that is not possible.
+fn open_history(config: &dashboard::Config) -> Option<Arc<History>> {
+    let opened = History::open(Some(&config.database)).or_else(|err| {
+        tracing::error!("the history will be lost on restart: {err:#}");
+        History::open(None)
+    });
+    match opened {
+        Ok(history) => Some(Arc::new(history)),
+        Err(err) => {
+            tracing::error!("the dashboard is off, it has no history: {err:#}");
+            None
+        }
+    }
 }
 
 /// Completes on Ctrl+C, or on SIGTERM where available (what container orchestrators send).
@@ -340,6 +474,23 @@ mod tests {
             1
         );
         assert!(agents("codex").is_err());
+    }
+
+    #[test]
+    fn what_the_dashboard_shows_of_a_command_leaves_its_arguments_out() {
+        let entries = [
+            ("REVIEW_BACKEND", "acp"),
+            ("ACP_COMMAND", "wrapper"),
+            ("ACP_ARGS", r#"["--key", "private value"]"#),
+            (
+                "REVIEW_AGENTS",
+                r#"{"codex": ["codex-acp", "private value"]}"#,
+            ),
+        ];
+        let backend = backend_info(test_env(&entries)).unwrap();
+        let agents = agent_commands(test_env(&entries)).unwrap();
+        assert_eq!(backend.command, "wrapper, with 2 arguments");
+        assert_eq!(agents["codex"], "codex-acp, with 1 argument");
     }
 
     #[test]

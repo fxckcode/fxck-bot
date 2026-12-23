@@ -2,3 +2,5 @@
 .env
 *.pem
 .atl/
+*.sqlite
+*.sqlite-*

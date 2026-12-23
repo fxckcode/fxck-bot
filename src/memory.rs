@@ -1,14 +1,23 @@
 //! In-memory adapters: fine for tests and single-process development.
 //! Nothing here survives a restart.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use crate::ports::{DeliveryStore, Job, JobQueue, Lease, PortError, RetryOutcome};
+use crate::ports::{
+    DeliveryStore, Job, JobQueue, Lease, PortError, QueueAdmin, QueueCounts, Requeued, RetryOutcome,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Queued,
+    InFlight,
+    Delayed,
+}
 
 pub struct InMemoryQueue {
     tx: mpsc::UnboundedSender<(Job, u32)>,
@@ -16,6 +25,7 @@ pub struct InMemoryQueue {
     max_attempts: u32,
     dead: Mutex<Vec<Job>>,
     seen: Mutex<HashSet<String>>,
+    places: Arc<Mutex<HashMap<String, Place>>>,
 }
 
 impl InMemoryQueue {
@@ -27,6 +37,7 @@ impl InMemoryQueue {
             max_attempts,
             dead: Mutex::default(),
             seen: Mutex::default(),
+            places: Arc::default(),
         }
     }
 
@@ -45,7 +56,12 @@ impl InMemoryQueue {
         })
     }
 
+    fn put(&self, id: &str, place: Place) {
+        self.places.lock().unwrap().insert(id.to_owned(), place);
+    }
+
     fn send(&self, job: Job) -> Result<(), PortError> {
+        self.put(&job.delivery_id, Place::Queued);
         self.tx
             .send((job, 1))
             .map_err(|_| PortError("queue closed".into()))
@@ -80,29 +96,71 @@ impl JobQueue for InMemoryQueue {
     async fn reserve(&self, wait: Duration) -> Result<Option<Lease>, PortError> {
         let mut rx = self.rx.lock().await;
         match tokio::time::timeout(wait, rx.recv()).await {
-            Ok(Some((job, attempt))) => Ok(Some(Lease {
-                job,
-                attempt,
-                token: String::new(),
-            })),
+            Ok(Some((job, attempt))) => {
+                self.put(&job.delivery_id, Place::InFlight);
+                Ok(Some(Lease {
+                    job,
+                    attempt,
+                    token: String::new(),
+                }))
+            }
             _ => Ok(None),
         }
     }
 
-    async fn ack(&self, _lease: &Lease) -> Result<(), PortError> {
+    async fn ack(&self, lease: &Lease) -> Result<(), PortError> {
+        self.places.lock().unwrap().remove(&lease.job.delivery_id);
         Ok(())
     }
 
     async fn retry(&self, lease: &Lease, delay: Duration) -> Result<RetryOutcome, PortError> {
         if lease.attempt >= self.max_attempts {
+            self.places.lock().unwrap().remove(&lease.job.delivery_id);
             self.dead.lock().unwrap().push(lease.job.clone());
             return Ok(RetryOutcome::DeadLettered);
         }
+        self.put(&lease.job.delivery_id, Place::Delayed);
         let (tx, job, next) = (self.tx.clone(), lease.job.clone(), lease.attempt + 1);
+        let places = self.places.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            places
+                .lock()
+                .unwrap()
+                .insert(job.delivery_id.clone(), Place::Queued);
             let _ = tx.send((job, next));
         });
         Ok(RetryOutcome::Retried)
+    }
+}
+
+#[async_trait]
+impl QueueAdmin for InMemoryQueue {
+    async fn counts(&self) -> Result<QueueCounts, PortError> {
+        let places = self.places.lock().unwrap();
+        let count = |place| places.values().filter(|p| **p == place).count() as u64;
+        Ok(QueueCounts {
+            queued: count(Place::Queued),
+            in_flight: count(Place::InFlight),
+            delayed: count(Place::Delayed),
+            dead: self.dead.lock().unwrap().len() as u64,
+        })
+    }
+
+    async fn requeue_dead(&self, id: &str) -> Result<Requeued, PortError> {
+        let mut dead = self.dead.lock().unwrap();
+        if self.places.lock().unwrap().contains_key(id) {
+            return Ok(Requeued::InFlight);
+        }
+        let Some(at) = dead.iter().position(|job| job.delivery_id == id) else {
+            return Ok(Requeued::NotFound);
+        };
+        self.send(dead.remove(at))?;
+        self.seen.lock().unwrap().insert(id.to_owned());
+        Ok(Requeued::Queued)
+    }
+
+    async fn dead_jobs(&self) -> Result<Vec<Job>, PortError> {
+        Ok(self.dead_letters())
     }
 }

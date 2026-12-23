@@ -12,8 +12,9 @@ use serenity::all::{
     CreateAutocompleteResponse, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
     CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
     EditInteractionResponse, EventHandler, GatewayIntents, GuildId, HttpError, Interaction, Ready,
-    ResolvedValue,
+    ResolvedValue, ShardStageUpdateEvent,
 };
+use serenity::gateway::ConnectionStage;
 use tokio::sync::{Mutex, watch};
 use tokio::time::{Instant, timeout_at};
 
@@ -50,6 +51,17 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn guild(&self) -> u64 {
+        self.access.guild
+    }
+
+    /// IDs of the people who can use the commands.
+    pub fn users(&self) -> Vec<u64> {
+        let mut users: Vec<_> = self.access.users.iter().copied().collect();
+        users.sort_unstable();
+        users
+    }
+
     /// `None` when Discord is not configured.
     pub fn from_env(env: impl Fn(&str) -> Result<String, VarError>) -> Result<Option<Self>> {
         let get = |name: &str| match env(name) {
@@ -93,12 +105,25 @@ pub struct Features {
     /// `None` when no review agents are configured.
     pub reviews: Option<Arc<dyn Reviews>>,
     pub activity: Arc<Activity>,
+    /// Turns true while the gateway is connected.
+    pub connected: watch::Sender<bool>,
 }
 
 struct Handler {
     access: Access,
     features: Features,
     cached_prs: Mutex<Option<(Instant, Vec<RepoPrs>)>>,
+}
+
+/// Enough of an ID to tell people apart, without revealing it.
+pub fn mask(id: &str) -> String {
+    match (
+        id.get(..4),
+        id.len().checked_sub(4).and_then(|i| id.get(i..)),
+    ) {
+        (Some(start), Some(end)) if id.len() > 8 => format!("{start}…{end}"),
+        _ => "…".into(),
+    }
 }
 
 /// Page number in a `prs:<button>:<page>` button ID, and whether to read GitHub again.
@@ -285,8 +310,9 @@ impl Handler {
         };
         command.defer_ephemeral(&ctx.http).await?;
         let started = unix_now();
+        let by = mask(&command.user.id.to_string());
         let (stages, mut stage) = watch::channel(Stage::Reading);
-        let work = reviews.review(agent, &pr, &stages);
+        let work = reviews.review(agent, &pr, &by, &stages);
         tokio::pin!(work);
         let result = loop {
             let card = progress_card(agent, &pr, *stage.borrow_and_update(), started);
@@ -318,6 +344,7 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         tracing::info!(bot = %ready.user.name, "connected to Discord");
+        self.features.connected.send_replace(true);
         let mut commands = vec![
             CreateCommand::new(PRS).description("List open pull requests and their review status"),
             CreateCommand::new(STATUS).description("Show what the bot is doing, live"),
@@ -343,6 +370,12 @@ impl EventHandler for Handler {
         if let Err(err) = guild.set_commands(&ctx.http, commands).await {
             tracing::error!(%err, "registering Discord commands failed; is the bot in the server?");
         }
+    }
+
+    async fn shard_stage_update(&self, _: Context, event: ShardStageUpdateEvent) {
+        self.features
+            .connected
+            .send_replace(event.new == ConnectionStage::Connected);
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -434,6 +467,12 @@ mod tests {
         assert!(!access.allows(Some(10), 3), "unlisted user");
         assert!(!access.allows(Some(11), 1), "another server");
         assert!(!access.allows(None, 1), "direct message");
+    }
+
+    #[test]
+    fn people_are_told_apart_without_revealing_their_id() {
+        assert_eq!(mask("118400000000000932"), "1184…0932");
+        assert_eq!(mask("12345678"), "…");
     }
 
     #[test]

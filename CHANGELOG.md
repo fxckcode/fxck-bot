@@ -13,9 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Pull request summaries and allow-listed labels through Anthropic API or ACP agents.
 - Discord `/prs`, `/review`, and `/status` commands.
 - Evidence-based review comments with a verification pass before publication.
+- Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
 
 ### Security
 
+- The dashboard listens on localhost, requires a password anywhere else, and never sends secrets to the browser.
 - HMAC verification over the original webhook body.
 - Non-root, read-only container deployment defaults.
 - Explicit handling guidance for untrusted pull request text and diffs.

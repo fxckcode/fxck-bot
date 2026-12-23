@@ -56,6 +56,134 @@ pub trait JobQueue: Send + Sync {
     async fn retry(&self, lease: &Lease, delay: Duration) -> Result<RetryOutcome, PortError>;
 }
 
+/// How many jobs are in each place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    pub queued: u64,
+    /// Reserved by the worker. Some of them may still wait for a free slot.
+    pub in_flight: u64,
+    pub delayed: u64,
+    pub dead: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requeued {
+    /// Back in the queue, with its attempts starting from one.
+    Queued,
+    /// Already waiting or running, so nothing was done.
+    InFlight,
+    /// Not in the dead-letter list.
+    NotFound,
+}
+
+/// What an operator can see of the queue, and do with it.
+#[async_trait]
+pub trait QueueAdmin: Send + Sync {
+    async fn counts(&self) -> Result<QueueCounts, PortError>;
+    /// Moves one job from the dead-letter list to the queue. Atomic: two calls at once
+    /// queue it once.
+    async fn requeue_dead(&self, id: &str) -> Result<Requeued, PortError>;
+    /// Jobs that exhausted their attempts, oldest first.
+    async fn dead_jobs(&self) -> Result<Vec<Job>, PortError>;
+}
+
+// ---- History ---------------------------------------------------------------
+
+/// The parts of an attempt, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Token,
+    Fetch,
+    Backend,
+    Publish,
+}
+
+/// What may be kept about a finding. Its evidence stays on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundProblem {
+    pub severity: &'static str,
+    pub title: String,
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+/// Something the bot did. Payloads, diffs and model output are never part of it.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Received(Job),
+    Duplicate {
+        id: String,
+    },
+    /// A webhook answered with a 503.
+    Refused,
+    AttemptStarted {
+        job: Job,
+        attempt: u32,
+    },
+    StepStarted {
+        id: String,
+        step: Step,
+    },
+    DiffCut {
+        id: String,
+    },
+    Posted {
+        id: String,
+        created: bool,
+        labels: Vec<String>,
+    },
+    Skipped {
+        id: String,
+        reason: &'static str,
+    },
+    /// The payload can never be processed.
+    Dropped {
+        id: String,
+    },
+    AttemptFailed {
+        id: String,
+        error: String,
+        /// `None` when it was the last attempt.
+        retry_in: Option<Duration>,
+    },
+    ReviewStarted {
+        id: String,
+        agent: String,
+        repo: String,
+        number: u64,
+        /// Who asked for it, already masked.
+        by: String,
+    },
+    /// `stage` is one of `reading`, `reviewing`, `checking` and `publishing`.
+    ReviewStage {
+        id: String,
+        stage: &'static str,
+        findings: Option<usize>,
+    },
+    ReviewDone {
+        id: String,
+        url: String,
+        findings: Vec<FoundProblem>,
+        discarded: usize,
+    },
+    ReviewFailed {
+        id: String,
+        failure: crate::failure::Failure,
+    },
+}
+
+/// Keeps what the bot does. Recording never blocks and never fails the work.
+pub trait Recorder: Send + Sync {
+    fn record(&self, event: Event);
+}
+
+/// Used when the dashboard is off.
+pub struct NoHistory;
+
+impl Recorder for NoHistory {
+    fn record(&self, _: Event) {}
+}
+
 // ---- Worker ports ----------------------------------------------------------
 
 /// Source of GitHub installation access tokens.
@@ -176,6 +304,11 @@ pub trait Installations: Send + Sync {
 #[async_trait]
 pub trait OpenPrSource: Send + Sync {
     async fn open_prs(&self) -> Result<Vec<RepoPrs>, PortError>;
+    /// What could be read, and how many installations could not.
+    /// `None` when the app is not installed anywhere.
+    async fn readable_prs(&self) -> Result<Option<(Vec<RepoPrs>, usize)>, PortError> {
+        Ok(Some((self.open_prs().await?, 0)))
+    }
 }
 
 // ---- Reviews ---------------------------------------------------------------

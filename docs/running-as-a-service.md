@@ -48,10 +48,11 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
    ```
 
    ```sh
-   REDIS_PASSWORD="$(openssl rand -hex 32)"
-   echo "REDIS_PASSWORD=$REDIS_PASSWORD" > .redis.env && chmod 600 .redis.env
-   docker compose --env-file .redis.env up -d redis
+   echo "REDIS_PASSWORD=$(openssl rand -hex 32)" >> .env && chmod 600 .env
+   docker compose up -d redis
    ```
+
+   Compose reads `.env` next to `docker-compose.yml` for the password.
 
 3. Install the agent and sign in **as `fxck-agent`** (for example `sudo -iu fxck-agent claude` and log in). See [Use a local agent over ACP](../README.md#use-a-local-agent-over-acp) for the commands each preset expects.
 

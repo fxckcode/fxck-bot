@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fxck-bot · self-hosted pull request assistant for Discord and GitHub</title>
+  <meta name="description" content="fxck-bot is an open source, self-hosted bot that summarizes, lists and reviews GitHub pull requests from Discord, and proves each finding before publishing it.">
+  <meta property="og:title" content="fxck-bot">
+  <meta property="og:description" content="Self-hosted pull request assistant for Discord and GitHub.">
+  <meta property="og:image" content="brand/banner.png">
+  <link rel="icon" href="brand/avatar.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="fonts.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a href="./" class="logo"><img src="brand/wordmark-dark.svg" alt="fxck-bot" width="150" height="34" class="on-dark"><img src="brand/wordmark-light.svg" alt="fxck-bot" width="150" height="34" class="on-light"></a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#proof">Proven findings</a>
+      <a href="#start">Get started</a>
+      <a href="https://github.com/fxckcode/fxck-bot">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Open source · MIT · Self-hosted</p>
+        <h1>Your pull requests, summarized and reviewed from Discord.</h1>
+        <p class="lead">fxck-bot runs on your own machine. It summarizes and labels new pull requests on GitHub, lists them in Discord, and reviews them with the agent you choose. Every finding is checked before it reaches GitHub.</p>
+        <p class="actions">
+          <a class="button primary" href="#start">Get started</a>
+          <a class="button" href="https://github.com/fxckcode/fxck-bot">View on GitHub</a>
+        </p>
+      </div>
+      <img class="mark" src="brand/avatar.svg" alt="" width="240" height="240">
+    </section>
+
+    <section id="features" aria-labelledby="features-title">
+      <h2 id="features-title">What it does</h2>
+      <div class="grid">
+        <article class="feature">
+          <h3><code>/prs</code> · Open pull requests</h3>
+          <p>Every open pull request where the GitHub App is installed, with CI and review state.</p>
+          <figure class="card" aria-label="Example of the /prs card in Discord">
+            <p class="card-title">Open pull requests</p>
+            <p class="card-head">example/app · 2 open</p>
+            <p><strong>#12</strong> Add rate limiting to the API</p>
+            <p class="muted">alice · 🟢 CI passing · ✅ Reviewed 2 hours ago</p>
+            <p><strong>#14</strong> Fix login redirect</p>
+            <p class="muted">bob · 🟡 CI pending · ⚪ Not reviewed</p>
+            <p class="buttons"><span>Refresh</span></p>
+          </figure>
+        </article>
+        <article class="feature">
+          <h3><code>/review</code> · Review with an agent</h3>
+          <p>Pick a pull request and an agent: Anthropic's API, or Claude Code, Codex, OpenCode or Antigravity over ACP.</p>
+          <figure class="card" aria-label="Example of the /review card in Discord">
+            <p class="card-title">Review of example/app#14</p>
+            <p><strong>claude</strong> finished: 1 major</p>
+            <p>🟠 <strong>major</strong> · The redirect accepts any host</p>
+            <p class="muted">Took 2 min 10 s · 1 discarded without proof</p>
+            <p class="buttons"><span>Open the review</span></p>
+          </figure>
+        </article>
+        <article class="feature">
+          <h3><code>/status</code> · Live activity</h3>
+          <p>What the bot is doing right now and its latest reviews, updated live for 14 minutes.</p>
+          <figure class="card" aria-label="Example of the /status card in Discord">
+            <p class="card-title">Bot status</p>
+            <p>⏳ example/app#12 · <strong>codex</strong> is trying to refute 2 findings</p>
+            <p>✅ example/app#14 · <strong>claude</strong> · 1 major</p>
+            <p class="buttons"><span>Refresh</span></p>
+          </figure>
+        </article>
+      </div>
+      <ul class="more">
+        <li>Summaries and allow-listed labels on every new pull request.</li>
+        <li>Replies in English or Spanish, following each Discord user's language.</li>
+        <li>A private dashboard with health, queue, history and errors.</li>
+        <li>Signed webhooks, a Redis queue with retries, and a non-root, read-only container.</li>
+      </ul>
+    </section>
+
+    <section id="proof" aria-labelledby="proof-title">
+      <h2 id="proof-title">No finding without proof</h2>
+      <ol class="steps">
+        <li><strong>Evidence first.</strong> Each finding needs the code that causes it, a concrete trigger, the result and a fix.</li>
+        <li><strong>A second pass tries to refute it.</strong> The agent reviews its own findings and drops the ones it cannot prove.</li>
+        <li><strong>Only then GitHub.</strong> What survives is published as one review, on the lines it is about.</li>
+      </ol>
+      <p>The rules are plain Markdown in <a href="https://github.com/fxckcode/fxck-bot/tree/main/.agents/skills">.agents/skills</a>, so you can read and change how the bot reviews.</p>
+    </section>
+
+    <section id="start" aria-labelledby="start-title">
+      <h2 id="start-title">Get started</h2>
+      <ol class="steps">
+        <li>Register a GitHub App with the <a href="https://github.com/fxckcode/fxck-bot#register-a-github-app">listed permissions</a>.</li>
+        <li>Download the Compose file and fill in <code>.env</code>:
+<pre><code>curl -fsSLO https://raw.githubusercontent.com/fxckcode/fxck-bot/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/fxckcode/fxck-bot/main/.env.example
+cp .env.example .env
+docker compose pull &amp;&amp; docker compose up -d</code></pre>
+        </li>
+        <li>Point the app's webhook at <code>https://&lt;your-host&gt;/webhook</code> and install it on a repository.</li>
+      </ol>
+      <p>Full guide in the <a href="https://github.com/fxckcode/fxck-bot#readme">README</a>. Updates and binaries are on the <a href="https://github.com/fxckcode/fxck-bot/releases">releases page</a>, with the <a href="https://github.com/fxckcode/fxck-bot/blob/main/CHANGELOG.md">changelog</a>.</p>
+    </section>
+  </main>
+
+  <footer>
+    <p>fxck-bot is MIT licensed. <a href="https://github.com/fxckcode/fxck-bot">Source</a> · <a href="https://github.com/fxckcode/fxck-bot/blob/main/CONTRIBUTING.md">Contribute</a> · <a href="https://github.com/fxckcode/fxck-bot/blob/main/SECURITY.md">Security</a></p>
+  </footer>
+</body>
+</html>

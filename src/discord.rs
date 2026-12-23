@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use async_trait::async_trait;
 use serenity::all::{
-    AutocompleteChoice, ButtonStyle, Client, CommandInteraction, CommandOptionType,
+    AutocompleteChoice, ButtonStyle, ChannelId, Client, CommandInteraction, CommandOptionType,
     ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
     CreateAutocompleteResponse, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
-    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, HttpError, Interaction, Ready,
-    ResolvedValue, ShardStageUpdateEvent,
+    CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
+    EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http, HttpError, Interaction,
+    Ready, ResolvedValue, ShardStageUpdateEvent,
 };
 use serenity::gateway::ConnectionStage;
 use tokio::sync::{Mutex, watch};
@@ -22,7 +23,8 @@ use crate::activity::{Activity, Stage, unix_now};
 use crate::card::{Button, Card, Tone};
 use crate::lang::{Lang, SPANISH_LOCALES};
 use crate::open_prs;
-use crate::ports::{OpenPrSource, PortError, RepoPrs};
+use crate::ports::{Channel, OpenPrSource, PortError, RepoPrs};
+use crate::releases::Announcer;
 use crate::review::{PrRef, Reviews, failed_card, progress_card};
 
 const PRS: &str = "prs";
@@ -52,11 +54,17 @@ impl Access {
 pub struct Config {
     token: String,
     access: Access,
+    release_channel: Option<u64>,
 }
 
 impl Config {
     pub fn guild(&self) -> u64 {
         self.access.guild
+    }
+
+    /// Where new releases are announced. `None` when nobody asked for it.
+    pub fn release_channel(&self) -> Option<u64> {
+        self.release_channel
     }
 
     /// IDs of the people who can use the commands.
@@ -88,9 +96,14 @@ impl Config {
             .collect::<Option<HashSet<u64>>>()
             .filter(|users| !users.is_empty())
             .context("DISCORD_ALLOWED_USER_IDS must be a comma-separated list of user IDs")?;
+        let release_channel = match get("DISCORD_RELEASE_CHANNEL_ID")?.as_str() {
+            "" => None,
+            text => Some(id(text).context("DISCORD_RELEASE_CHANNEL_ID must be a channel ID")?),
+        };
         Ok(Some(Self {
             token,
             access: Access { guild, users },
+            release_channel,
         }))
     }
 }
@@ -136,7 +149,7 @@ fn prs_button(id: &str) -> Option<(usize, bool)> {
     Some((page.parse().ok()?, button == "refresh"))
 }
 
-fn message(card: Card) -> EditInteractionResponse {
+fn parts(card: Card) -> (CreateEmbed, Vec<CreateButton>) {
     let mut embed = CreateEmbed::new()
         .color(card.tone.color())
         .title(card.title)
@@ -155,6 +168,11 @@ fn message(card: Card) -> EditInteractionResponse {
                 .disabled(!enabled),
         })
         .collect();
+    (embed, buttons)
+}
+
+fn message(card: Card) -> EditInteractionResponse {
+    let (embed, buttons) = parts(card);
     let rows = if buttons.is_empty() {
         vec![]
     } else {
@@ -474,11 +492,31 @@ impl EventHandler for Handler {
     }
 }
 
+/// The channel new releases are announced in.
+struct ReleaseChannel {
+    http: Arc<Http>,
+    id: ChannelId,
+}
+
+#[async_trait]
+impl Channel for ReleaseChannel {
+    async fn post(&self, card: Card) -> Result<(), PortError> {
+        let (embed, buttons) = parts(card);
+        let mut notice = CreateMessage::new().embed(embed);
+        if !buttons.is_empty() {
+            notice = notice.components(vec![CreateActionRow::Buttons(buttons)]);
+        }
+        let sent = self.id.send_message(&self.http, notice).await;
+        sent.map(drop).map_err(|err| PortError(log_text(err)))
+    }
+}
+
 /// Runs until `shutdown` completes. Serenity reconnects by itself once connected.
 pub async fn run(
     config: Config,
     features: Features,
     shutdown: impl Future<Output = ()>,
+    announcer: Announcer,
 ) -> Result<()> {
     // Slash commands need no gateway intents.
     let mut client = Client::builder(&config.token, GatewayIntents::empty())
@@ -490,7 +528,18 @@ pub async fn run(
         .await
         .context("creating the Discord client")?;
     let shards = client.shard_manager.clone();
+    let releases = config.release_channel.map(|id| ReleaseChannel {
+        http: client.http.clone(),
+        id: ChannelId::new(id),
+    });
+    let announce = async {
+        match &releases {
+            Some(channel) => announcer.watch(channel).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
+        () = announce => Ok(()),
         result = client.start() => result.context("running the Discord client"),
         () = shutdown => {
             shards.shutdown_all().await;
@@ -550,6 +599,43 @@ mod tests {
         assert!(!access.allows(Some(10), 3), "unlisted user");
         assert!(!access.allows(Some(11), 1), "another server");
         assert!(!access.allows(None, 1), "direct message");
+    }
+
+    #[test]
+    fn releases_are_announced_only_in_a_chosen_channel() {
+        let users = ("DISCORD_ALLOWED_USER_IDS", "1");
+        let off = config(&[TOKEN, GUILD, users]).unwrap().unwrap();
+        assert_eq!(off.release_channel(), None);
+        let channel = ("DISCORD_RELEASE_CHANNEL_ID", "77");
+        let on = config(&[TOKEN, GUILD, users, channel]).unwrap().unwrap();
+        assert_eq!(on.release_channel(), Some(77));
+        let wrong = ("DISCORD_RELEASE_CHANNEL_ID", "#news");
+        assert_eq!(
+            error(&[TOKEN, GUILD, users, wrong]),
+            "DISCORD_RELEASE_CHANNEL_ID must be a channel ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_notice_is_a_message_in_the_chosen_channel() {
+        let (base, log) =
+            crate::testutil::mock(|_| (axum::http::StatusCode::FORBIDDEN, String::new())).await;
+        let http = serenity::all::HttpBuilder::new("secret-token")
+            .proxy(base)
+            .ratelimiter_disabled(true)
+            .build();
+        let channel = ReleaseChannel {
+            http: Arc::new(http),
+            id: ChannelId::new(77),
+        };
+        let card = Card::new(Tone::Notice, "fxck-bot 0.2.0 is out", "Read the notes.")
+            .link("Release notes", "https://example.com/v0.2.0");
+        assert!(channel.post(card).await.is_err(), "a refusal is reported");
+
+        let sent = log.lock().unwrap();
+        assert!(sent[0].path_and_query.ends_with("/channels/77/messages"));
+        assert!(sent[0].body.contains("fxck-bot 0.2.0 is out"));
+        assert!(sent[0].body.contains("https://example.com/v0.2.0"));
     }
 
     #[test]

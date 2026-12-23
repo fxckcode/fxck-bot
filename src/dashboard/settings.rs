@@ -67,6 +67,13 @@ pub fn sections(bot: &Running<'_>) -> Vec<Section> {
                     mask(&config.guild().to_string()),
                 ),
                 Row::value("Allowed people", "DISCORD_ALLOWED_USER_IDS", count).details(people),
+                Row::value(
+                    "Release notices",
+                    "DISCORD_RELEASE_CHANNEL_ID",
+                    config
+                        .release_channel()
+                        .map_or_else(|| "Off".into(), |id| mask(&id.to_string())),
+                ),
             ]
         }
     };

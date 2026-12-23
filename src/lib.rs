@@ -18,6 +18,7 @@ pub mod poll;
 pub mod ports;
 pub mod prompt;
 pub mod redis_adapters;
+pub mod releases;
 pub mod review;
 pub mod runner;
 pub mod setup;

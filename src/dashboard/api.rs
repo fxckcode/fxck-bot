@@ -12,13 +12,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::monitor::VersionCheck;
 use super::queries::{self, DAY, Filters, MAX_ATTEMPTS};
 use super::server::Visitor;
 use super::{CachedPrs, Dashboard};
 use crate::failure::{self, Failure};
 use crate::history::{AuditEntry, History, now_ms};
 use crate::ports::{CiState, OpenPr, Requeued};
+use crate::releases::VersionCheck;
 
 const PRS_LAST: Duration = Duration::from_secs(60);
 const PRS_PATIENCE: Duration = Duration::from_secs(20);

@@ -151,7 +151,7 @@
   // ---- small components
   const Rel = ({ at }) => { useNow(); return at ? html`<time datetime=${new Date(at).toISOString()} title=${full(at)}>${ago(at)}</time>` : html`<span>Never</span>`; };
   function prUrl(repo, n) {
-    if (typeof repo !== 'string' || !/^[a-z0-9-]+\/(?!\.{1,2}$)[\w.-]+$/i.test(repo) || !Number.isSafeInteger(n) || n < 1) return null;
+    if (typeof repo !== 'string' || !/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/.test(repo) || !Number.isSafeInteger(n) || n < 1) return null;
     return `https://github.com/${repo}/pull/${n}`;
   }
   function Ext({ to, children, cls = '', label }) {

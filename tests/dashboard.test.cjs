@@ -97,6 +97,14 @@ test('Stopped ends the reason with one period, including when the error is absen
   }
 });
 
+test('Delivery Detail links pull requests owned by a managed user', async () => {
+  const { pages } = await dashboard({
+    '/api/deliveries/delivery-id': delivery({ ...valid, repo: 'owner_emu/example.repo' }),
+  });
+  assert.deepEqual(githubLinks(pages.Delivery({ id: 'delivery-id' })),
+    ['https://github.com/owner_emu/example.repo/pull/42']);
+});
+
 test('Sign in renders an identified password field with autofill metadata', async () => {
   const { app } = await dashboard();
   const password = [...render(app)].find((node) => node.type === 'input' && node.props.type === 'password');

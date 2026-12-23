@@ -283,6 +283,8 @@ struct Context<'a> {
     truncated: bool,
     /// Whether the second check ran.
     checked: bool,
+    /// Whether findings go on their lines. Without it they are all listed in the body.
+    inline: bool,
 }
 
 fn build_review(context: Context, reply: &Reply) -> NewReview {
@@ -299,7 +301,7 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
         let title = format!("**{}: {}**", f.severity.title(), inert(&one_line(&f.title)));
         let failure = inert(f.failure.trim());
         let fix = inert(f.fix.trim());
-        match f.line {
+        match f.line.filter(|_| context.inline) {
             Some(line) => comments.push(LineComment {
                 path: f.path.clone(),
                 line,
@@ -307,12 +309,13 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
             }),
             None => {
                 let place = one_line(&f.path).replace('`', "");
+                let place = match f.line {
+                    Some(line) => format!("`{place}:{line}`"),
+                    None => format!("`{place}`, removed code"),
+                };
                 let code = one_line(&f.evidence).replace('`', "");
                 let text = format!("{failure}\n\n**Fix:** {fix}").replace('\n', "\n  ");
-                let _ = writeln!(
-                    elsewhere,
-                    "- {title} (`{place}`, removed code)\n\n  `{code}`\n\n  {text}"
-                );
+                let _ = writeln!(elsewhere, "- {title} ({place})\n\n  `{code}`\n\n  {text}");
             }
         }
     }
@@ -328,6 +331,11 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
     }
     if context.truncated {
         body.push_str("\nThe diff was too large, so only the first part was reviewed.\n");
+    }
+    if !context.inline && !reply.findings.is_empty() {
+        body.push_str(
+            "\nThe branch changed while this review was running, so the findings are listed here instead of on their lines.\n",
+        );
     }
     NewReview {
         commit: context.commit,
@@ -734,28 +742,44 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
             reply.summary = "No problem could be shown with code from this change.".into();
         }
         let discarded = claimed - reply.findings.len();
-        let review = build_review(
-            Context {
-                agent,
-                commit: details.head_sha,
-                truncated: full.len() > MAX_DIFF_CHARS,
-                checked,
-            },
-            &reply,
-        );
+        let context = |inline| Context {
+            agent,
+            commit: details.head_sha.clone(),
+            truncated: full.len() > MAX_DIFF_CHARS,
+            checked,
+            inline,
+        };
+        let review = build_review(context(true), &reply);
         stage(Stage::Publishing);
         // The agent may take minutes: the token comes from the cache, refreshed if needed.
         let token = self.app.token(installation).await?;
-        let url = self
-            .api
-            .submit_review(&token, repo, number, &review)
-            .await?;
+        let url = match self.api.submit_review(&token, repo, number, &review).await {
+            // A push during the review can move the lines out of the diff. GitHub then
+            // rejects the whole review, so nothing was published and sending it again is safe.
+            Err(err) if is_rejected(&err) && !review.comments.is_empty() => {
+                tracing::warn!(
+                    repo,
+                    number,
+                    "line comments rejected, publishing them in the body"
+                );
+                let review = build_review(context(false), &reply);
+                self.api
+                    .submit_review(&token, repo, number, &review)
+                    .await?
+            }
+            result => result?,
+        };
         Ok(Reviewed {
             url,
             findings: reply.findings,
             discarded,
         })
     }
+}
+
+/// GitHub's answer when a review comments on a line that is not in the pull request's diff.
+fn is_rejected(err: &PortError) -> bool {
+    err.0.starts_with("github returned 422")
 }
 
 #[async_trait]
@@ -931,6 +955,7 @@ mod tests {
             commit: "abc".into(),
             truncated,
             checked,
+            inline: true,
         };
         let reply = Reply {
             summary: "Adds things.".into(),
@@ -1168,6 +1193,9 @@ mod tests {
     struct FakeApi {
         missing: bool,
         diff: &'static str,
+        /// Answers every review with line comments like GitHub does after a push.
+        stale_lines: bool,
+        /// Every review it was asked to publish, including the rejected ones.
         sent: Mutex<Vec<NewReview>>,
     }
 
@@ -1197,6 +1225,9 @@ mod tests {
             review: &NewReview,
         ) -> Result<String, PortError> {
             self.sent.lock().unwrap().push(review.clone());
+            if self.stale_lines && !review.comments.is_empty() {
+                return Err(PortError("github returned 422 Unprocessable Entity".into()));
+            }
             Ok("https://x/review".into())
         }
     }
@@ -1314,6 +1345,75 @@ mod tests {
             let unchecked = sent[0].body.contains("not double-checked");
             assert_eq!(unchecked, summary == "S");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_line_comments_are_published_once_in_the_body() {
+        let stale = FakeApi {
+            stale_lines: true,
+            ..with_diff()
+        };
+        let (service, api) = service(Some(5), stale, REPLY, CONFIRMED);
+        let done = review(&service, "codex").await.unwrap();
+        assert_eq!(
+            (done.url.as_str(), done.findings.len()),
+            ("https://x/review", 1)
+        );
+        let sent = api.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "one rejected attempt, then one review");
+        assert_eq!(sent[0].comments.len(), 1);
+        assert!(sent[1].comments.is_empty());
+        assert_eq!(sent[1].commit, "abc");
+        assert!(sent[1].body.contains("**Major: T** (`a.rs:1`)"));
+        assert!(
+            sent[1]
+                .body
+                .contains("listed here instead of on their lines")
+        );
+        assert!(!sent[0].body.contains("listed here instead"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_publishing_errors_are_not_retried() {
+        struct Denied(Mutex<usize>);
+
+        #[async_trait]
+        impl ReviewApi for Denied {
+            async fn details(
+                &self,
+                t: &str,
+                r: &str,
+                n: u64,
+            ) -> Result<Option<PrDetails>, PortError> {
+                with_diff().details(t, r, n).await
+            }
+            async fn review_diff(&self, _t: &str, _r: &str, _n: u64) -> Result<String, PortError> {
+                Ok(DIFF.into())
+            }
+            async fn submit_review(
+                &self,
+                _t: &str,
+                _r: &str,
+                _n: u64,
+                _review: &NewReview,
+            ) -> Result<String, PortError> {
+                *self.0.lock().unwrap() += 1;
+                Err(PortError("github returned 403 Forbidden".into()))
+            }
+        }
+
+        let api = Arc::new(Denied(Mutex::new(0)));
+        let agent: Arc<dyn Agent> = Arc::new(FakeAgent(REPLY, CONFIRMED));
+        let service = ReviewService::new(
+            Arc::new(FakeApp(Some(5))),
+            api.clone(),
+            BTreeMap::from([("codex".to_owned(), agent)]),
+            Activity::new(),
+            Arc::new(crate::ports::NoHistory),
+        );
+        let err = review(&service, "codex").await.unwrap_err();
+        assert!(matches!(err, ReviewError::Github(_)));
+        assert_eq!(*api.0.lock().unwrap(), 1);
     }
 
     #[tokio::test(start_paused = true)]

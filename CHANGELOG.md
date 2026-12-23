@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `/prs` lists the installations it could read and says how many it could not, instead of failing.
+- `/review` lists its findings in the review body when a push makes GitHub reject the line comments.
 - Signed GitHub webhook intake with delivery deduplication.
 - Persistent Redis queue with retries and dead-letter handling.
 - Pull request summaries and allow-listed labels through Anthropic API or ACP agents.

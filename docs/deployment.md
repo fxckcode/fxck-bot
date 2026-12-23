@@ -1,5 +1,7 @@
 # Deployment
 
+For an always-on install that restarts by itself, see [Keep the bot running on a server](running-as-a-service.md).
+
 ## Recommended topology
 
 - One `fxck-bot` process and one persistent Redis instance.

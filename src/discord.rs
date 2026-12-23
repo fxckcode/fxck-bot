@@ -31,6 +31,9 @@ const STATUS: &str = "status";
 const REFRESH_STATUS: &str = "status:refresh";
 /// Suggestions and pages ask for PRs often, so GitHub is read at most this often for them.
 const PRS_TTL: Duration = Duration::from_secs(60);
+/// Open pull requests the app could read, and how many installations it could not.
+/// `None` when the app is not installed anywhere.
+type Listing = Option<(Vec<RepoPrs>, usize)>;
 /// Discord lets a reply be edited for 15 minutes.
 const LIVE_FOR: Duration = Duration::from_secs(14 * 60);
 
@@ -113,7 +116,7 @@ pub struct Features {
 struct Handler {
     access: Access,
     features: Features,
-    cached_prs: Mutex<Option<(Instant, Vec<RepoPrs>)>>,
+    cached_prs: Mutex<Option<(Instant, Listing)>>,
 }
 
 /// Enough of an ID to tell people apart, without revealing it.
@@ -253,7 +256,26 @@ impl Handler {
     async fn prs_card(&self, page: usize, fresh: bool, lang: Lang) -> Card {
         let t = |en, es| lang.pick(en, es);
         match self.read_prs(fresh).await {
-            Ok(repos) => open_prs::card(&repos, page, &self.features.activity.snapshot(), lang),
+            Ok(Some((repos, unreadable))) => open_prs::card(
+                &repos,
+                page,
+                &self.features.activity.snapshot(),
+                unreadable,
+                lang,
+            ),
+            Ok(None) => {
+                let text = t(
+                    "The GitHub App is not installed on any account. Install it on a repository first.",
+                    "La GitHub App no está instalada en ninguna cuenta. Instálala primero en un repositorio.",
+                );
+                let retry = format!("prs:refresh:{page}");
+                let title = t("Open pull requests", "Pull requests abiertos");
+                Card::new(Tone::Notice, title, text).press(
+                    t("Try again", "Reintentar"),
+                    retry,
+                    true,
+                )
+            }
             Err(err) => {
                 tracing::error!(%err, "listing open pull requests failed");
                 let text = t(
@@ -313,7 +335,8 @@ impl Handler {
             && let Some(typed) = command.data.autocomplete()
         {
             match self.read_prs(false).await {
-                Ok(repos) => {
+                Ok(listing) => {
+                    let repos = listing.map(|(repos, _)| repos).unwrap_or_default();
                     let choices = open_prs::suggest(&repos, typed.value)
                         .into_iter()
                         .map(|(label, value)| AutocompleteChoice::new(label, value));
@@ -326,7 +349,7 @@ impl Handler {
         command.create_response(&ctx.http, response).await
     }
 
-    async fn read_prs(&self, fresh: bool) -> Result<Vec<RepoPrs>, PortError> {
+    async fn read_prs(&self, fresh: bool) -> Result<Listing, PortError> {
         // Held while reading, so quick keystrokes share one request.
         let mut cached = self.cached_prs.lock().await;
         if let Some((read_at, repos)) = &*cached
@@ -335,7 +358,7 @@ impl Handler {
         {
             return Ok(repos.clone());
         }
-        let repos = self.features.prs.open_prs().await?;
+        let repos = self.features.prs.readable_prs().await?;
         *cached = Some((Instant::now(), repos.clone()));
         Ok(repos)
     }

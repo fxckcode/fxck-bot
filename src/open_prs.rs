@@ -97,7 +97,14 @@ fn header(repo: &RepoPrs, pr: &OpenPr, lang: Lang) -> String {
 }
 
 /// `page` starts at 0 and is clamped, because PRs may close while the card is open.
-pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, lang: Lang) -> Card {
+/// `unreadable` counts the app installations whose pull requests could not be read.
+pub fn card(
+    repos: &[RepoPrs],
+    page: usize,
+    activity: &Snapshot,
+    unreadable: usize,
+    lang: Lang,
+) -> Card {
     let t = |en, es| lang.pick(en, es);
     let all: Vec<_> = repos
         .iter()
@@ -114,14 +121,31 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, lang: Lang) -> 
         }
         text.push_str(&pr_lines(&repo.repo, pr, activity, lang));
     }
-    if all.is_empty() {
+    if all.is_empty() && unreadable > 0 {
+        text.push_str(t(
+            "None in the repositories that could be read.",
+            "Ninguno en los repositorios que se pudieron leer.",
+        ));
+    } else if all.is_empty() {
         text.push_str(t(
             "None in the repositories where the GitHub App is installed.",
             "Ninguno en los repositorios donde está instalada la GitHub App.",
         ));
     }
     let total: usize = repos.iter().map(|r| r.total).sum();
+    // In the footer, so it never takes room from the listed pull requests.
     let mut footer = Vec::new();
+    match unreadable {
+        0 => {}
+        1 => footer.push(t(
+            "⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing; check the bot logs",
+            "⚠️ No se pudo leer 1 instalación de la GitHub App, faltan sus pull requests; revisa los logs del bot",
+        ).into()),
+        n => footer.push(lang.pick(
+            format!("⚠️ {n} installations of the GitHub App could not be read, their pull requests are missing; check the bot logs"),
+            format!("⚠️ No se pudieron leer {n} instalaciones de la GitHub App, faltan sus pull requests; revisa los logs del bot"),
+        )),
+    }
     if last > 0 {
         let (word, of) = lang.pick(("Page", "of"), ("Página", "de"));
         footer.push(format!("{word} {} {of} {}", page + 1, last + 1));
@@ -140,8 +164,13 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, lang: Lang) -> 
             .into(),
         );
     }
+    let tone = if unreadable > 0 {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
     let title = t("Open pull requests", "Pull requests abiertos");
-    let mut card = Card::new(Tone::Info, title, text).footer(footer.join(" · "));
+    let mut card = Card::new(tone, title, text).footer(footer.join(" · "));
     if last > 0 {
         let previous = page.saturating_sub(1);
         card = card
@@ -212,7 +241,7 @@ mod tests {
     }
 
     fn text(repos: &[RepoPrs]) -> String {
-        card(repos, 0, &Snapshot::default(), Lang::En).text
+        card(repos, 0, &Snapshot::default(), 0, Lang::En).text
     }
 
     /// Labels of the buttons that can be pressed, with their IDs.
@@ -252,7 +281,14 @@ mod tests {
             ..pr(1, "t")
         };
         let of = |pr: OpenPr, activity: &Activity| {
-            let text = card(&[repo("o/r", vec![pr])], 0, &activity.snapshot(), Lang::En).text;
+            let text = card(
+                &[repo("o/r", vec![pr])],
+                0,
+                &activity.snapshot(),
+                0,
+                Lang::En,
+            )
+            .text;
             text.trim_end().lines().last().unwrap().to_owned()
         };
         let activity = Activity::new();
@@ -278,7 +314,7 @@ mod tests {
 
     #[test]
     fn says_so_when_there_is_nothing_open() {
-        let empty = card(&[], 3, &Snapshot::default(), Lang::En);
+        let empty = card(&[], 3, &Snapshot::default(), 0, Lang::En);
         assert_eq!(
             empty.text,
             "None in the repositories where the GitHub App is installed."
@@ -295,7 +331,7 @@ mod tests {
             ..repo("o/b", (7..=11).map(|n| pr(n, "t")).collect())
         };
         let repos = [first, second];
-        let page = |n| card(&repos, n, &Snapshot::default(), Lang::En);
+        let page = |n| card(&repos, n, &Snapshot::default(), 0, Lang::En);
         let numbers = |card: &Card| -> Vec<u64> {
             let starts = card.text.lines().filter_map(|l| l.strip_prefix("**[#"));
             starts
@@ -380,7 +416,7 @@ mod tests {
         );
         job.stage(Stage::Reviewing);
         let repos = [repo("o/r", vec![pr(7, "First")])];
-        let es = card(&repos, 0, &activity.snapshot(), Lang::Es);
+        let es = card(&repos, 0, &activity.snapshot(), 0, Lang::Es);
         assert_eq!(es.title, "Pull requests abiertos");
         assert!(es.text.contains("· 1 abiertos\n"), "{}", es.text);
         assert!(
@@ -389,11 +425,41 @@ mod tests {
             "{}",
             es.text
         );
-        let en = card(&repos, 0, &activity.snapshot(), Lang::En);
+        let en = card(&repos, 0, &activity.snapshot(), 0, Lang::En);
         assert!(
             en.text
                 .contains("⏳ codex is looking for problems · started <t:")
         );
         assert_eq!(en.title, "Open pull requests");
+    }
+
+    #[test]
+    fn missing_installations_are_named_and_never_look_like_an_empty_list() {
+        let partial = card(
+            &[repo("o/r", vec![pr(7, "First")])],
+            0,
+            &Snapshot::default(),
+            1,
+            Lang::En,
+        );
+        assert_eq!(partial.tone, Tone::Warning);
+        assert!(partial.footer.starts_with(
+            "⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing"
+        ));
+        assert!(partial.text.contains("First"));
+
+        let none_readable = card(&[], 0, &Snapshot::default(), 2, Lang::En);
+        assert!(none_readable.footer.starts_with("⚠️ 2 installations"));
+        assert_eq!(
+            none_readable.text,
+            "None in the repositories that could be read."
+        );
+
+        let empty = card(&[], 0, &Snapshot::default(), 0, Lang::En);
+        assert_eq!(empty.tone, Tone::Info);
+        assert_eq!(
+            empty.text,
+            "None in the repositories where the GitHub App is installed."
+        );
     }
 }

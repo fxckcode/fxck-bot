@@ -403,7 +403,7 @@ impl ReviewError {
             }
             (Self::Agent(err), Lang::Es) => format!(
                 "El agente no pudo terminar: {} No se publicó nada.",
-                agent_failure_es(Failure::of(None, &err.0))
+                agent_failure_es(&err.0)
             ),
             (Self::Github(_), Lang::Es) => {
                 "GitHub no aceptó una petición. Revisa los logs del bot.".into()
@@ -424,8 +424,14 @@ impl ReviewError {
 }
 
 /// Why an agent stopped, for Spanish readers. The adapters' own messages are English.
-fn agent_failure_es(failure: Failure) -> &'static str {
-    match failure.kind {
+fn agent_failure_es(message: &str) -> &'static str {
+    if message.contains("access denied") {
+        return "El proveedor negó el acceso. Revisa a qué modelos tiene acceso la cuenta.";
+    }
+    if message.contains("unavailable") {
+        return "El proveedor no está disponible. Reinténtalo más tarde.";
+    }
+    match Failure::of(None, message).kind {
         "anthropic_auth" => "Anthropic rechazó la API key. Revisa ANTHROPIC_API_KEY.",
         "anthropic_rate" | "agent_rate" => {
             "El proveedor limitó las peticiones. Espera unos minutos y reinténtalo."
@@ -1115,6 +1121,15 @@ mod tests {
             quota.text(Lang::Es),
             "El agente no pudo terminar: El agente se quedó sin cuota. \
              Espera a que se renueve o usa otro agente. No se publicó nada."
+        );
+
+        let denied = ReviewError::Agent(PortError(
+            "ACP provider access denied; check the account's model access".into(),
+        ));
+        assert!(
+            denied
+                .text(Lang::Es)
+                .contains("Revisa a qué modelos tiene acceso")
         );
 
         let failed = failed_card(&pr(), &ReviewError::NotFound, Lang::Es);

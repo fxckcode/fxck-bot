@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Persistent Redis queue with retries and dead-letter handling.
 - Pull request summaries and allow-listed labels through Anthropic API or ACP agents.
 - Discord `/prs`, `/review`, and `/status` commands.
+- Discord replies in English or Spanish, following each user's Discord language. GitHub reviews stay in English.
 - Evidence-based review comments with a verification pass before publication.
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
 

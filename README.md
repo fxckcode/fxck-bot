@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/fxckcode/fxck-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/fxckcode/fxck-bot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 
 `fxck-bot` is a self-hosted Rust bot that summarizes and labels GitHub pull requests, and lists and reviews them from Discord. It accepts signed GitHub webhooks, deduplicates deliveries, and processes jobs asynchronously.
 

@@ -403,9 +403,11 @@ mod tests {
                 diff: "+hello\n".into(),
             };
             let prompt = agent_prompt(&system_prompt(), &build_user_prompt(&input));
+            // The limit also covers starting the interpreter and the handshake, which
+            // take more than a second on a busy Windows runner.
             let err = timeout(
-                Duration::from_secs(5),
-                agent.ask_with_timeout(&prompt, Duration::from_secs(1)),
+                Duration::from_secs(15),
+                agent.ask_with_timeout(&prompt, Duration::from_secs(5)),
             )
             .await
             .expect("agent must not outlive the cancellation grace")

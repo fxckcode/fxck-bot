@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- SQLite updated for CVE-2026-119375 (RUSTSEC-2026-0459). Building now needs Rust 1.89.
 - The dashboard listens on localhost, requires a password anywhere else, and never sends secrets to the browser.
 - HMAC verification over the original webhook body.
 - Non-root, read-only container deployment defaults.

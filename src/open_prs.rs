@@ -87,17 +87,6 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, unreadable: usi
     let last = all.len().saturating_sub(1) / PRS_PER_PAGE;
     let page = page.min(last);
     let mut text = String::new();
-    if unreadable > 0 {
-        let which = if unreadable == 1 {
-            "1 installation of the GitHub App could not be read, so its pull requests are missing."
-                .to_owned()
-        } else {
-            format!(
-                "{unreadable} installations of the GitHub App could not be read, so their pull requests are missing."
-            )
-        };
-        text.push_str(&format!("⚠️ {which} Check the bot logs.\n\n"));
-    }
     let mut current = "";
     for (repo, pr) in all.iter().skip(page * PRS_PER_PAGE).take(PRS_PER_PAGE) {
         if repo.repo != current {
@@ -112,7 +101,13 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, unreadable: usi
         text.push_str("None in the repositories where the GitHub App is installed.");
     }
     let total: usize = repos.iter().map(|r| r.total).sum();
+    // In the footer, so it never takes room from the listed pull requests.
     let mut footer = Vec::new();
+    match unreadable {
+        0 => {}
+        1 => footer.push("⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing; check the bot logs".into()),
+        n => footer.push(format!("⚠️ {n} installations of the GitHub App could not be read, their pull requests are missing; check the bot logs")),
+    }
     if last > 0 {
         footer.push(format!("Page {} of {}", page + 1, last + 1));
     }
@@ -351,14 +346,17 @@ mod tests {
             1,
         );
         assert_eq!(partial.tone, Tone::Warning);
-        assert!(partial.text.starts_with(
-            "⚠️ 1 installation of the GitHub App could not be read, so its pull requests are missing."
+        assert!(partial.footer.starts_with(
+            "⚠️ 1 installation of the GitHub App could not be read, its pull requests are missing"
         ));
         assert!(partial.text.contains("First"));
 
-        let none_readable = card(&[], 0, &Snapshot::default(), 2).text;
-        assert!(none_readable.starts_with("⚠️ 2 installations"));
-        assert!(none_readable.ends_with("None in the repositories that could be read."));
+        let none_readable = card(&[], 0, &Snapshot::default(), 2);
+        assert!(none_readable.footer.starts_with("⚠️ 2 installations"));
+        assert_eq!(
+            none_readable.text,
+            "None in the repositories that could be read."
+        );
 
         let empty = card(&[], 0, &Snapshot::default(), 0);
         assert_eq!(empty.tone, Tone::Info);

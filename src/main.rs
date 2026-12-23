@@ -7,6 +7,7 @@ use fxck_bot::{
     acp::AcpAgent,
     activity::Activity,
     anthropic::AnthropicSummarizer,
+    config,
     dashboard::{
         self, Backend, Dashboard, Sources,
         settings::{self, public_address, public_command},
@@ -17,10 +18,12 @@ use fxck_bot::{
     github_prs::GithubOpenPrs,
     history::History,
     memory::InMemoryQueue,
+    poll::Poller,
     ports::{Agent, DeliveryStore, JobQueue, NoHistory, QueueAdmin, Recorder, Summarizer},
     redis_adapters::{self, RedisQueue},
     review::{ReviewService, Reviews, parse_agents},
     runner::{Runner, default_backoff},
+    setup,
     webhook::{self, AppState},
     worker::Worker,
 };
@@ -34,10 +37,6 @@ const MAX_ATTEMPTS: u32 = 3;
 /// Key prefix for everything this bot stores in Redis.
 const REDIS_PREFIX: &str = "fxckbot";
 
-fn required_env(name: &str) -> Result<String> {
-    required_value(name, std::env::var(name))
-}
-
 fn required_value(name: &str, value: Result<String, std::env::VarError>) -> Result<String> {
     let value = match value {
         Ok(value) => value,
@@ -46,10 +45,6 @@ fn required_value(name: &str, value: Result<String, std::env::VarError>) -> Resu
     };
     anyhow::ensure!(!value.trim().is_empty(), "{name} must not be blank");
     Ok(value)
-}
-
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
 fn optional_value(name: &str, value: Result<String, std::env::VarError>) -> Result<Option<String>> {
@@ -104,6 +99,18 @@ fn review_summarizer(
 
 const DEFAULT_MODEL: &str = "claude-haiku-5-5";
 const DEFAULT_ANTHROPIC_API: &str = "https://api.anthropic.com";
+const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// Whether nothing about GitHub has been configured yet.
+fn is_fresh_install(env: impl Fn(&str) -> Result<String, std::env::VarError>) -> bool {
+    [
+        "GITHUB_APP_ID",
+        "GITHUB_WEBHOOK_SECRET",
+        "GITHUB_PRIVATE_KEY_PATH",
+    ]
+    .iter()
+    .all(|name| env(name) == Err(std::env::VarError::NotPresent))
+}
 
 /// What the dashboard may say about the backend chosen by [`review_summarizer`].
 fn backend_info(env: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<Backend> {
@@ -165,21 +172,56 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    let config_path = config::path(|name| std::env::var(name));
+    let load = || match &config_path {
+        Some(path) => config::Saved::load(path),
+        None => Ok(config::Saved::default()),
+    };
+    let mut saved = load()?;
+    if let Some(path) = &config_path
+        && is_fresh_install(|name| saved.get(|n| std::env::var(n), name))
+    {
+        let get = |name: &str| saved.get(|n| std::env::var(n), name);
+        let port: u16 = get("PORT")
+            .unwrap_or_else(|_| "3000".into())
+            .parse()
+            .context("PORT must be a number")?;
+        let github_api = get("GITHUB_API_URL").unwrap_or_else(|_| DEFAULT_GITHUB_API.into());
+        // Elsewhere than this computer, a missing setting stays an error.
+        if let Some(panel) =
+            dashboard::Config::from_env(get, port)?.filter(|panel| panel.address.ip().is_loopback())
+        {
+            let done = setup::run(panel.address, path.clone(), github_api, shutdown_signal());
+            if !done.await? {
+                return Ok(());
+            }
+            saved = load()?;
+        }
+    }
+    let env = |name: &str| saved.get(|n| std::env::var(n), name);
+    let required_env = |name: &str| required_value(name, env(name));
+    let env_or = |name: &str, default: &str| env(name).unwrap_or_else(|_| default.to_owned());
+
+    let polls = match env_or("GITHUB_EVENTS", "webhook").as_str() {
+        "webhook" => false,
+        "poll" => true,
+        _ => anyhow::bail!("GITHUB_EVENTS must be webhook or poll"),
+    };
     let webhook_secret = required_env("GITHUB_WEBHOOK_SECRET")?;
     let app_id = required_env("GITHUB_APP_ID")?;
     let key_path = required_env("GITHUB_PRIVATE_KEY_PATH")?;
     let bot_login = required_env("GITHUB_BOT_LOGIN")?;
-    let summarizer = review_summarizer(|name| std::env::var(name))?;
-    let discord_config = discord::Config::from_env(|name| std::env::var(name))?;
-    let agents = review_agents(|name| std::env::var(name))?;
+    let summarizer = review_summarizer(env)?;
+    let discord_config = discord::Config::from_env(env)?;
+    let agents = review_agents(env)?;
     let port: u16 = env_or("PORT", "3000")
         .parse()
         .context("PORT must be a number")?;
-    let github_api = env_or("GITHUB_API_URL", "https://api.github.com");
-    let dashboard_config = dashboard::Config::from_env(|name| std::env::var(name), port)?;
-    let backend = backend_info(|name| std::env::var(name))?;
-    let agent_commands = agent_commands(|name| std::env::var(name))?;
-    let redis_url = std::env::var("REDIS_URL").ok();
+    let github_api = env_or("GITHUB_API_URL", DEFAULT_GITHUB_API);
+    let dashboard_config = dashboard::Config::from_env(env, port)?;
+    let backend = backend_info(env)?;
+    let agent_commands = agent_commands(env)?;
+    let redis_url = env("REDIS_URL").ok();
     let redis_address = redis_url.as_deref().map(public_address);
 
     // The bot works without its dashboard: a problem with it is only logged.
@@ -256,6 +298,21 @@ async fn main() -> Result<()> {
     let stopped = |mut rx: watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|stop| *stop).await;
     };
+
+    let poll_task = polls.then(|| {
+        let seen = config_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map_or_else(|| "seen.json".into(), |folder| folder.join("seen.json"));
+        let poller = Poller {
+            app: tokens.clone(),
+            api: api.clone(),
+            store: store.clone(),
+            history: recorder.clone(),
+            seen,
+        };
+        tokio::spawn(poller.run(stopped(stop_rx.clone())))
+    });
 
     let runner = Runner {
         queue,
@@ -335,7 +392,9 @@ async fn main() -> Result<()> {
         })
     });
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    // Nothing is sent to a computer that asks, so it listens to nobody else.
+    let host = if polls { "127.0.0.1" } else { "0.0.0.0" };
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
     tracing::info!(port, "listening");
     axum::serve(listener, webhook::router(state))
         .with_graceful_shutdown(stopped(stop_rx))
@@ -343,7 +402,10 @@ async fn main() -> Result<()> {
 
     // HTTP is down; let in-flight jobs finish before exiting.
     runner_task.await?;
-    for task in [discord_task, dashboard_task].into_iter().flatten() {
+    for task in [discord_task, dashboard_task, poll_task]
+        .into_iter()
+        .flatten()
+    {
         task.await?;
     }
     Ok(())

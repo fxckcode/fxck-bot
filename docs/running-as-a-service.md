@@ -35,7 +35,23 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
    sudo useradd --system --home /var/lib/fxck-agent --create-home fxck-agent
    ```
 
-2. Start only Redis from Compose: `docker compose up -d redis`. It listens on `127.0.0.1:6390`.
+2. Start only Redis from Compose. It listens on `127.0.0.1:6390` without a password, so on this setup any local user, the agent included, could read the queued webhooks. Give it a password with a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+   ```yaml
+   services:
+     redis:
+       command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+       environment:
+         REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+       healthcheck:
+         test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping"]
+   ```
+
+   ```sh
+   REDIS_PASSWORD="$(openssl rand -hex 32)"
+   echo "REDIS_PASSWORD=$REDIS_PASSWORD" > .redis.env && chmod 600 .redis.env
+   docker compose --env-file .redis.env up -d redis
+   ```
 
 3. Install the agent and sign in **as `fxck-agent`** (for example `sudo -iu fxck-agent claude` and log in). See [Use a local agent over ACP](../README.md#use-a-local-agent-over-acp) for the commands each preset expects.
 
@@ -55,7 +71,7 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
 
    Then set `ACP_COMMAND=/usr/local/bin/fxck-agent-acp` (and use the same wrapper in `REVIEW_AGENTS`). Adjust the agent path to the one `which` shows for `fxck-agent`.
 
-5. Put the configuration in `/etc/fxck-bot/env` (owner `fxck-bot`, mode `600`) in `NAME=value` form, like `.env`, with `REDIS_URL=redis://127.0.0.1:6390` and `GITHUB_PRIVATE_KEY_PATH=/etc/fxck-bot/github-app.pem` (owner `fxck-bot`, mode `600`). The binary does not read `.env` by itself; systemd loads the file.
+5. Put the configuration in `/etc/fxck-bot/env` (owner `fxck-bot`, mode `600`) in `NAME=value` form, like `.env`, with `REDIS_URL=redis://:<REDIS_PASSWORD>@127.0.0.1:6390` and `GITHUB_PRIVATE_KEY_PATH=/etc/fxck-bot/github-app.pem` (owner `fxck-bot`, mode `600`). The binary does not read `.env` by itself; systemd loads the file.
 
 6. `/etc/systemd/system/fxck-bot.service`:
 

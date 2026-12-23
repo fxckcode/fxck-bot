@@ -111,18 +111,18 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=${VERSION#v}" \
             --label "org.opencontainers.image.licenses=MIT" \
-            -t "$image:${VERSION#v}" -t "$image:latest" .
+            -t "$image:${VERSION#v}" .
           out="$(docker run --rm "$image:${VERSION#v}" 2>&1 || true)"
           echo "$out" | grep -F "GITHUB_WEBHOOK_SECRET is not set"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image:${VERSION#v}"
-          docker push "$image:latest"
 
   publish:
     needs: [binaries, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - name: Check the archives against their checksums
         env:
@@ -133,6 +133,13 @@ jobs:
           cat ./*.sha256 > SHA256SUMS
           sha256sum --check SHA256SUMS
           gh release upload "$VERSION" SHA256SUMS --repo "$GITHUB_REPOSITORY"
+      - name: Point latest at this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:latest" "$image:${VERSION#v}"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

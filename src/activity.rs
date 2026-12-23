@@ -23,6 +23,16 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// Its name in the history.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Reading => "reading",
+            Self::Reviewing => "reviewing",
+            Self::Checking(_) => "checking",
+            Self::Publishing => "publishing",
+        }
+    }
+
     /// What is happening, for lists with one line per review.
     pub fn doing(self) -> String {
         match self {
@@ -156,6 +166,11 @@ pub struct Job {
 }
 
 impl Job {
+    /// Unique across restarts, unlike the number of the job.
+    pub fn history_id(&self) -> String {
+        format!("review-{:x}-{}", self.activity.started_at, self.id)
+    }
+
     pub fn stage(&self, stage: Stage) {
         self.activity.state.send_modify(|s| {
             if let Some(r) = s.running.iter_mut().find(|r| r.id == self.id) {

@@ -13,6 +13,8 @@
 
 Discord is an outbound connection. Its commands query GitHub installations and can start separate ACP review sessions. Automatic webhook summaries and Discord reviews have independent backend configuration.
 
+The dashboard runs in the same process, on its own listener. Every part of the bot reports what it does through the `Recorder` port. One thread writes it to SQLite, so a slow disk never delays a job. The page is built into the binary, reads a JSON API and listens for changes over server-sent events.
+
 ## Trust boundaries
 
 - Webhook bodies, pull request text, diffs, model output, and issue content are untrusted.

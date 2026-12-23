@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::ports::{InstallationTokens, Job, PortError, PrApi, PrInput, Summarizer};
+use crate::ports::{
+    Event, InstallationTokens, Job, PortError, PrApi, PrInput, Recorder, Step, Summarizer,
+};
 
 /// Hidden marker that identifies the bot's single summary comment.
 pub const MARKER: &str = "<!-- fxck-bot:summary -->";
@@ -39,6 +41,7 @@ pub struct Worker {
     pub tokens: Arc<dyn InstallationTokens>,
     pub api: Arc<dyn PrApi>,
     pub summarizer: Arc<dyn Summarizer>,
+    pub history: Arc<dyn Recorder>,
 }
 
 #[derive(Deserialize)]
@@ -91,18 +94,33 @@ impl Worker {
 
         let repo = &ev.repository.full_name;
         let number = ev.pull_request.number;
+        let id = &job.delivery_id;
+        let step = |step| {
+            self.history.record(Event::StepStarted {
+                id: id.clone(),
+                step,
+            });
+        };
+        step(Step::Token);
         let token = self.tokens.token(installation.id).await?;
 
-        let diff = truncate_diff(&self.api.diff(&token, repo, number).await?, MAX_DIFF_CHARS);
+        step(Step::Fetch);
+        let full = self.api.diff(&token, repo, number).await?;
+        if full.len() > MAX_DIFF_CHARS {
+            self.history.record(Event::DiffCut { id: id.clone() });
+        }
+        let diff = truncate_diff(&full, MAX_DIFF_CHARS);
         let input = PrInput {
             title: ev.pull_request.title,
             body: ev.pull_request.body.unwrap_or_default(),
             diff,
         };
+        step(Step::Backend);
         let result = self.summarizer.summarize(&input).await?;
         let labels = filter_labels(&result.labels);
 
         let body = format!("{MARKER}\n## Summary\n\n{}\n", result.summary.trim());
+        step(Step::Publish);
         let created = match self.api.find_comment(&token, repo, number, MARKER).await? {
             Some(id) => {
                 self.api.update_comment(&token, repo, id, &body).await?;
@@ -156,7 +174,7 @@ mod tests {
 
     use crate::acp::AcpAgent;
     use crate::memory::InMemoryQueue;
-    use crate::ports::JobQueue;
+    use crate::ports::{JobQueue, NoHistory};
     use crate::runner::{Runner, default_backoff};
 
     #[derive(Default)]
@@ -262,6 +280,7 @@ mod tests {
                 tokens: Arc::new(FakeTokens),
                 api,
                 summarizer: s.clone(),
+                history: Arc::new(NoHistory),
             },
             s,
         )
@@ -352,6 +371,7 @@ mod tests {
                     scenario.into(),
                 ],
             )),
+            history: Arc::new(NoHistory),
         }
     }
 
@@ -413,6 +433,7 @@ mod tests {
         let runner = Runner {
             queue: queue.clone(),
             store: queue,
+            history: Arc::new(NoHistory),
             handler: Arc::new(worker),
             concurrency: 2,
             backoff: default_backoff,

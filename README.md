@@ -82,6 +82,14 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `DISCORD_ALLOWED_USER_IDS` | With Discord | Comma-separated IDs of the users who may use commands |
 | `REVIEW_AGENTS` | No | JSON object with the agents offered by `/review` in Discord. See [Review from Discord](#review-from-discord) |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
+| `DASHBOARD_PASSWORD` | With Compose | Password for the [dashboard](#open-the-dashboard), 12 characters or more. Optional only when it listens on localhost |
+| `DASHBOARD_ENABLED` | No | `false` turns the dashboard off |
+| `DASHBOARD_PORT` | No | Dashboard port, or host loopback port with Compose; defaults to `3001` |
+| `DASHBOARD_BIND` | No | IP address the dashboard listens on; defaults to `127.0.0.1`. Compose sets it |
+| `DASHBOARD_SESSION_HOURS` | No | How long a sign-in lasts; defaults to `12` |
+| `DASHBOARD_HISTORY_DAYS` | No | How long the history is kept; defaults to `30` |
+| `DASHBOARD_DB_PATH` | No | SQLite history file; defaults to `fxck-bot.sqlite`. Compose sets `/data/fxck-bot.sqlite` |
+| `DASHBOARD_UPDATE_CHECK` | No | `true` asks GitHub twice a day whether there is a new version. It never updates by itself |
 
 ### Use a local agent over ACP
 
@@ -178,6 +186,14 @@ npx smee-client -u <smee-url> -t http://127.0.0.1:3000/webhook
 ```
 
 Keep the client running while testing. GitHub sends to the channel; the client forwards to the bot's local `/webhook`.
+
+## Open the dashboard
+
+The bot serves a private dashboard on its own port. Set `DASHBOARD_PASSWORD` in `.env`, start the bot and open <http://localhost:3001>.
+
+It shows the health of each connection, the queue, every webhook and review step by step, the open pull requests, the errors and the settings. You can retry a job that gave up, and each retry is written to an audit log. Settings are read-only, and secrets only say whether they are set.
+
+The dashboard never leaves your machine unless you publish its port. To open it on a server, use an SSH tunnel: `ssh -L 3001:localhost:3001 you@server`. If a reverse proxy publishes it, use HTTPS and never the public address of `/webhook`.
 
 ## Install the app on pilot repositories
 

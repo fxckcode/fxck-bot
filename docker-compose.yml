@@ -22,8 +22,14 @@ services:
     environment:
       REDIS_URL: redis://redis:6379
       PORT: "3000"
+      # Inside the container it must listen on every address. Only this machine can reach
+      # it, through the port below, and it needs DASHBOARD_PASSWORD.
+      DASHBOARD_BIND: 0.0.0.0
+      DASHBOARD_PORT: "3001"
+      DASHBOARD_DB_PATH: /data/fxck-bot.sqlite
       GITHUB_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
     volumes:
+      - bot_data:/data
       - type: bind
         source: ${GITHUB_PRIVATE_KEY_HOST_PATH:-./github-app.pem}
         target: /run/secrets/github-app.pem
@@ -32,6 +38,7 @@ services:
           create_host_path: false
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
+      - "127.0.0.1:${DASHBOARD_PORT:-3001}:3001"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
       interval: 30s
@@ -45,3 +52,4 @@ services:
 
 volumes:
   redis_data:
+  bot_data:

@@ -13,10 +13,12 @@ use tokio::sync::{Semaphore, watch};
 use crate::activity::{Activity, Stage};
 use crate::card::{Card, Tone};
 use crate::diff::{NumberedDiff, Place};
+use crate::failure::{self, Failure};
 use crate::github_api::check_repo;
 use crate::open_prs::plain;
 use crate::ports::{
-    Agent, InstallationTokens, Installations, LineComment, NewReview, PortError, PrInput, ReviewApi,
+    Agent, Event, FoundProblem, InstallationTokens, Installations, LineComment, NewReview,
+    PortError, PrInput, Recorder, ReviewApi,
 };
 use crate::prompt::build_user_prompt;
 use crate::worker::{MAX_DIFF_CHARS, truncate_diff};
@@ -109,6 +111,16 @@ impl Finding {
         match self.line {
             Some(line) => format!("{}:{line}", self.path),
             None => self.path.clone(),
+        }
+    }
+
+    fn to_history(&self) -> FoundProblem {
+        let short = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        FoundProblem {
+            severity: self.severity.name(),
+            title: short(&self.title).chars().take(120).collect(),
+            path: short(&self.path),
+            line: self.line,
         }
     }
 }
@@ -356,6 +368,67 @@ pub enum ReviewError {
     Github(#[from] PortError),
 }
 
+impl ReviewError {
+    /// What the history keeps about it.
+    fn failure(&self) -> Failure {
+        match self {
+            Self::NotInstalled => failure::NOT_INSTALLED,
+            Self::NotFound => failure::NOT_FOUND,
+            Self::EmptyDiff => failure::EMPTY_DIFF,
+            Self::UnknownAgent | Self::Busy => failure::UNKNOWN,
+            Self::Agent(err) | Self::Github(err) => Failure::of(None, &err.0),
+        }
+    }
+}
+
+/// Follows one review in the history. Dropping it unfinished records that it stopped.
+struct Trail<'a> {
+    history: &'a dyn Recorder,
+    id: String,
+    is_open: bool,
+}
+
+impl Trail<'_> {
+    fn stage(&self, stage: Stage) {
+        self.history.record(Event::ReviewStage {
+            id: self.id.clone(),
+            stage: stage.key(),
+            findings: match stage {
+                Stage::Checking(n) => Some(n),
+                _ => None,
+            },
+        });
+    }
+
+    fn finish(mut self, result: &Result<Reviewed, ReviewError>) {
+        self.is_open = false;
+        let id = self.id.clone();
+        self.history.record(match result {
+            Ok(done) => Event::ReviewDone {
+                id,
+                url: done.url.clone(),
+                discarded: done.discarded,
+                findings: done.findings.iter().map(Finding::to_history).collect(),
+            },
+            Err(err) => Event::ReviewFailed {
+                id,
+                failure: err.failure(),
+            },
+        });
+    }
+}
+
+impl Drop for Trail<'_> {
+    fn drop(&mut self) {
+        if self.is_open {
+            self.history.record(Event::ReviewFailed {
+                id: self.id.clone(),
+                failure: failure::INTERRUPTED,
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Reviewed {
     url: String,
@@ -473,11 +546,12 @@ pub fn parse_agents(json: &str) -> anyhow::Result<BTreeMap<String, Vec<String>>>
 #[async_trait]
 pub trait Reviews: Send + Sync {
     fn agents(&self) -> Vec<String>;
-    /// Reports each step through `stages`.
+    /// Reports each step through `stages`. `by` says who asked, without revealing it.
     async fn review(
         &self,
         agent: &str,
         pr: &PrRef,
+        by: &str,
         stages: &watch::Sender<Stage>,
     ) -> Result<Reviewed, ReviewError>;
 }
@@ -488,6 +562,7 @@ pub struct ReviewService<A> {
     agents: BTreeMap<String, Arc<dyn Agent>>,
     slots: Semaphore,
     activity: Arc<Activity>,
+    history: Arc<dyn Recorder>,
 }
 
 impl<A: Installations + InstallationTokens> ReviewService<A> {
@@ -496,6 +571,7 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
         api: Arc<dyn ReviewApi>,
         agents: BTreeMap<String, Arc<dyn Agent>>,
         activity: Arc<Activity>,
+        history: Arc<dyn Recorder>,
     ) -> Self {
         Self {
             app,
@@ -503,6 +579,7 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
             agents,
             slots: Semaphore::new(MAX_CONCURRENT_REVIEWS),
             activity,
+            history,
         }
     }
 
@@ -606,16 +683,31 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
         &self,
         agent: &str,
         pr: &PrRef,
+        by: &str,
         stages: &watch::Sender<Stage>,
     ) -> Result<Reviewed, ReviewError> {
         let model = self.agents.get(agent).ok_or(ReviewError::UnknownAgent)?;
         let _slot = self.slots.try_acquire().map_err(|_| ReviewError::Busy)?;
         let job = self.activity.start(agent, pr);
+        let trail = Trail {
+            history: self.history.as_ref(),
+            id: job.history_id(),
+            is_open: true,
+        };
+        self.history.record(Event::ReviewStarted {
+            id: trail.id.clone(),
+            agent: agent.into(),
+            repo: pr.repo.clone(),
+            number: pr.number,
+            by: by.into(),
+        });
         let stage = |stage| {
             job.stage(stage);
+            trail.stage(stage);
             stages.send_replace(stage);
         };
         let result = self.run(agent, model.as_ref(), pr, &stage).await;
+        trail.finish(&result);
         job.finish(match &result {
             Ok(done) => Ok((counts(&done.findings), done.url.clone())),
             Err(err) => Err(err.to_string()),
@@ -1013,7 +1105,13 @@ mod tests {
         let agents = BTreeMap::from([("codex".to_owned(), agent)]);
         let app = Arc::new(FakeApp(installation));
         (
-            ReviewService::new(app, api.clone(), agents, Activity::new()),
+            ReviewService::new(
+                app,
+                api.clone(),
+                agents,
+                Activity::new(),
+                Arc::new(crate::ports::NoHistory),
+            ),
             api,
         )
     }
@@ -1023,7 +1121,7 @@ mod tests {
         agent: &str,
     ) -> Result<Reviewed, ReviewError> {
         let stages = watch::Sender::new(Stage::Reading);
-        service.review(agent, &pr(), &stages).await
+        service.review(agent, &pr(), "tester", &stages).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -1033,7 +1131,7 @@ mod tests {
         let mut changes = stages.subscribe();
         let mut seen = Vec::new();
         let pr = pr();
-        let work = service.review("codex", &pr, &stages);
+        let work = service.review("codex", &pr, "tester", &stages);
         tokio::pin!(work);
         loop {
             tokio::select! {

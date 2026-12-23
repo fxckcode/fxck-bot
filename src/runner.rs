@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::ports::{DeliveryStore, Job, JobQueue, Lease, RetryOutcome};
+use crate::ports::{DeliveryStore, Event, Job, JobQueue, Lease, Recorder, RetryOutcome};
 use crate::worker::{Outcome, Worker, WorkerError};
 
 #[async_trait]
@@ -39,6 +39,7 @@ pub struct Runner {
     pub queue: Arc<dyn JobQueue>,
     pub store: Arc<dyn DeliveryStore>,
     pub handler: Arc<dyn JobHandler>,
+    pub history: Arc<dyn Recorder>,
     pub concurrency: usize,
     pub backoff: fn(u32) -> Duration,
     /// How long one `reserve` call waits; also the worst-case shutdown latency.
@@ -121,6 +122,7 @@ impl Runner {
                 queue: self.queue.clone(),
                 store: self.store.clone(),
                 handler: self.handler.clone(),
+                history: self.history.clone(),
                 backoff: self.backoff,
             };
             let permits = permits.clone();
@@ -146,32 +148,50 @@ struct Ctx {
     queue: Arc<dyn JobQueue>,
     store: Arc<dyn DeliveryStore>,
     handler: Arc<dyn JobHandler>,
+    history: Arc<dyn Recorder>,
     backoff: fn(u32) -> Duration,
 }
 
 impl Ctx {
     async fn process(&self, lease: Lease) {
         let id = lease.job.delivery_id.clone();
+        self.history.record(Event::AttemptStarted {
+            job: lease.job.clone(),
+            attempt: lease.attempt,
+        });
         match self.handler.handle(&lease.job).await {
             Ok(outcome) => {
                 tracing::info!(delivery_id = %id, ?outcome, "job done");
                 self.ack(&lease).await;
+                self.history.record(match outcome {
+                    Outcome::Skipped(reason) => Event::Skipped { id, reason },
+                    Outcome::Posted { created, labels } => Event::Posted {
+                        id,
+                        created,
+                        labels,
+                    },
+                });
             }
             // A payload that cannot be understood will not improve on retry.
             Err(WorkerError::Payload(err)) => {
                 tracing::error!(delivery_id = %id, %err, "job dropped: unusable payload");
                 self.ack(&lease).await;
+                self.history.record(Event::Dropped { id });
             }
             Err(WorkerError::Port(err)) => {
-                match self
-                    .queue
-                    .retry(&lease, (self.backoff)(lease.attempt))
-                    .await
-                {
+                let delay = (self.backoff)(lease.attempt);
+                let failed = |retry_in| Event::AttemptFailed {
+                    id: id.clone(),
+                    error: err.to_string(),
+                    retry_in,
+                };
+                match self.queue.retry(&lease, delay).await {
                     Ok(RetryOutcome::Retried) => {
+                        self.history.record(failed(Some(delay)));
                         tracing::warn!(delivery_id = %id, attempt = lease.attempt, %err, "job failed, will retry");
                     }
                     Ok(RetryOutcome::DeadLettered) => {
+                        self.history.record(failed(None));
                         tracing::error!(delivery_id = %id, attempt = lease.attempt, %err, "job dead-lettered");
                         // Let a manual redelivery from GitHub be accepted again.
                         if let Err(e) = self.store.release(&id).await {
@@ -276,6 +296,7 @@ mod tests {
             queue: queue.clone(),
             store: queue.clone(),
             handler: handler.clone(),
+            history: Arc::new(crate::ports::NoHistory),
             concurrency,
             backoff: backoff10,
             poll: Duration::from_secs(1),

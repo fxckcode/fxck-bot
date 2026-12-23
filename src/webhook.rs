@@ -1,6 +1,7 @@
 //! Public webhook receiver: verify, deduplicate, enqueue, answer fast.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -17,6 +18,8 @@ use crate::{
 
 /// GitHub delivers payloads up to 25 MB; axum's default limit is 2 MB.
 const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+/// How long `/ready` waits for the delivery store before saying it is not ready.
+const READY_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,9 +31,26 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { (StatusCode::OK, "ok") }))
+        .route("/ready", get(ready))
         .route("/webhook", post(handle))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+/// Liveness is `/health`; this says whether a webhook would be queued now.
+/// The answer never says why, so it is safe to expose with `/webhook`.
+async fn ready(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    match tokio::time::timeout(READY_PATIENCE, state.store.ready()).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready"),
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "not ready: the delivery store does not answer");
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+        }
+        Err(_) => {
+            tracing::warn!("not ready: the delivery store took too long to answer");
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+        }
+    }
 }
 
 /// Events the worker understands. Everything else is acknowledged and dropped.
@@ -115,6 +135,75 @@ mod tests {
             .to_bytes();
         assert_eq!(body.as_ref(), b"ok");
         assert!(rx.try_reserve().is_none());
+    }
+
+    async fn get_text(app: Router, path: &str) -> (StatusCode, String) {
+        let res = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_in_memory_queue_is_ready_without_redis() {
+        let (app, _rx) = app();
+        let answer = get_text(app, "/ready").await;
+        assert_eq!(answer, (StatusCode::OK, "ready".into()));
+    }
+
+    struct Down {
+        hangs: bool,
+    }
+
+    #[async_trait]
+    impl DeliveryStore for Down {
+        async fn enqueue_once(&self, _: Job) -> Result<bool, PortError> {
+            Err(PortError("redis: private-host:6379 refused".into()))
+        }
+
+        async fn release(&self, _: &str) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        async fn ready(&self) -> Result<(), PortError> {
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(PortError("redis: private-host:6379 refused".into()))
+        }
+    }
+
+    fn down(hangs: bool) -> Router {
+        router(AppState {
+            secret: Arc::from(SECRET),
+            store: Arc::new(Down { hangs }),
+            history: Arc::new(NoHistory),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_store_that_fails_is_not_ready_but_still_alive_and_says_nothing_more() {
+        let not_ready = (StatusCode::SERVICE_UNAVAILABLE, "not ready".to_string());
+        assert_eq!(get_text(down(false), "/ready").await, not_ready);
+        assert_eq!(
+            get_text(down(false), "/health").await,
+            (StatusCode::OK, "ok".into())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_hangs_is_not_ready_after_a_short_wait() {
+        let answer = get_text(down(true), "/ready").await;
+        assert_eq!(
+            answer,
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready".into())
+        );
     }
 
     fn app() -> (Router, Arc<InMemoryQueue>) {

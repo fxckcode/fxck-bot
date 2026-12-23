@@ -9,12 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - ACP agents' plain answers that only mention a quota are no longer reported as an exhausted quota.
+- `/prs` lists the installations it could read and says how many it could not, instead of failing.
 - Signed GitHub webhook intake with delivery deduplication.
 - Persistent Redis queue with retries and dead-letter handling.
 - Pull request summaries and allow-listed labels through Anthropic API or ACP agents.
 - Discord `/prs`, `/review`, and `/status` commands.
 - Evidence-based review comments with a verification pass before publication.
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
+- `/ready` readiness check, separate from the `/health` liveness check.
 
 ### Security
 

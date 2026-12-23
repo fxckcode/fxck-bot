@@ -78,7 +78,8 @@ fn header(repo: &RepoPrs, pr: &OpenPr) -> String {
 }
 
 /// `page` starts at 0 and is clamped, because PRs may close while the card is open.
-pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
+/// `unreadable` counts the app installations whose pull requests could not be read.
+pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot, unreadable: usize) -> Card {
     let all: Vec<_> = repos
         .iter()
         .flat_map(|repo| repo.prs.iter().map(move |pr| (repo, pr)))
@@ -86,6 +87,17 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
     let last = all.len().saturating_sub(1) / PRS_PER_PAGE;
     let page = page.min(last);
     let mut text = String::new();
+    if unreadable > 0 {
+        let which = if unreadable == 1 {
+            "1 installation of the GitHub App could not be read, so its pull requests are missing."
+                .to_owned()
+        } else {
+            format!(
+                "{unreadable} installations of the GitHub App could not be read, so their pull requests are missing."
+            )
+        };
+        text.push_str(&format!("⚠️ {which} Check the bot logs.\n\n"));
+    }
     let mut current = "";
     for (repo, pr) in all.iter().skip(page * PRS_PER_PAGE).take(PRS_PER_PAGE) {
         if repo.repo != current {
@@ -94,7 +106,9 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
         }
         text.push_str(&pr_lines(&repo.repo, pr, activity));
     }
-    if all.is_empty() {
+    if all.is_empty() && unreadable > 0 {
+        text.push_str("None in the repositories that could be read.");
+    } else if all.is_empty() {
         text.push_str("None in the repositories where the GitHub App is installed.");
     }
     let total: usize = repos.iter().map(|r| r.total).sum();
@@ -108,7 +122,12 @@ pub fn card(repos: &[RepoPrs], page: usize, activity: &Snapshot) -> Card {
     if total > all.len() {
         footer.push("only the oldest of each are listed".into());
     }
-    let mut card = Card::new(Tone::Info, "Open pull requests", text).footer(footer.join(" · "));
+    let tone = if unreadable > 0 {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
+    let mut card = Card::new(tone, "Open pull requests", text).footer(footer.join(" · "));
     if last > 0 {
         let previous = page.saturating_sub(1);
         card = card
@@ -167,7 +186,7 @@ mod tests {
     }
 
     fn text(repos: &[RepoPrs]) -> String {
-        card(repos, 0, &Snapshot::default()).text
+        card(repos, 0, &Snapshot::default(), 0).text
     }
 
     /// Labels of the buttons that can be pressed, with their IDs.
@@ -207,7 +226,7 @@ mod tests {
             ..pr(1, "t")
         };
         let of = |pr: OpenPr, activity: &Activity| {
-            let text = card(&[repo("o/r", vec![pr])], 0, &activity.snapshot()).text;
+            let text = card(&[repo("o/r", vec![pr])], 0, &activity.snapshot(), 0).text;
             text.trim_end().lines().last().unwrap().to_owned()
         };
         let activity = Activity::new();
@@ -233,7 +252,7 @@ mod tests {
 
     #[test]
     fn says_so_when_there_is_nothing_open() {
-        let empty = card(&[], 3, &Snapshot::default());
+        let empty = card(&[], 3, &Snapshot::default(), 0);
         assert_eq!(
             empty.text,
             "None in the repositories where the GitHub App is installed."
@@ -250,7 +269,7 @@ mod tests {
             ..repo("o/b", (7..=11).map(|n| pr(n, "t")).collect())
         };
         let repos = [first, second];
-        let page = |n| card(&repos, n, &Snapshot::default());
+        let page = |n| card(&repos, n, &Snapshot::default(), 0);
         let numbers = |card: &Card| -> Vec<u64> {
             let starts = card.text.lines().filter_map(|l| l.strip_prefix("**[#"));
             starts
@@ -320,6 +339,32 @@ mod tests {
         assert!(
             out.iter()
                 .all(|(l, v)| l.chars().count() <= 100 && v.chars().count() <= 100)
+        );
+    }
+
+    #[test]
+    fn missing_installations_are_named_and_never_look_like_an_empty_list() {
+        let partial = card(
+            &[repo("o/r", vec![pr(7, "First")])],
+            0,
+            &Snapshot::default(),
+            1,
+        );
+        assert_eq!(partial.tone, Tone::Warning);
+        assert!(partial.text.starts_with(
+            "⚠️ 1 installation of the GitHub App could not be read, so its pull requests are missing."
+        ));
+        assert!(partial.text.contains("First"));
+
+        let none_readable = card(&[], 0, &Snapshot::default(), 2).text;
+        assert!(none_readable.starts_with("⚠️ 2 installations"));
+        assert!(none_readable.ends_with("None in the repositories that could be read."));
+
+        let empty = card(&[], 0, &Snapshot::default(), 0);
+        assert_eq!(empty.tone, Tone::Info);
+        assert_eq!(
+            empty.text,
+            "None in the repositories where the GitHub App is installed."
         );
     }
 }

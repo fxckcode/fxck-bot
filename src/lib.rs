@@ -11,6 +11,7 @@ pub mod github_api;
 pub mod github_auth;
 pub mod github_prs;
 pub mod history;
+pub mod lang;
 pub mod memory;
 pub mod open_prs;
 pub mod poll;

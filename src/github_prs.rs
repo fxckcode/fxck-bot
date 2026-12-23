@@ -367,6 +367,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_unreadable_installation_leaves_the_others_and_is_counted() {
+        let (base, _) = mock(|r| {
+            if r.headers["authorization"] == "Bearer tok-2" {
+                return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+            }
+            let body = if r.path_and_query == "/graphql" {
+                json!({"data": {"nodes": [repo("o/r", vec![pr(1, json!(null))])]}})
+            } else {
+                json!({"repositories": [{"node_id": "R1"}]})
+            };
+            (StatusCode::OK, body.to_string())
+        })
+        .await;
+        let api = Arc::new(GithubRest::new(&base, "b[bot]").unwrap());
+        let read = |ids| GithubOpenPrs::new(Arc::new(FakeApp(ids)), api.clone());
+
+        let (repos, unreadable) = read(vec![1, 2]).readable_prs().await.unwrap().unwrap();
+        assert_eq!((repos.len(), unreadable), (1, 1));
+        assert!(read(vec![2]).readable_prs().await.is_err(), "nothing read");
+        assert!(read(vec![]).readable_prs().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn follows_repository_pages_and_splits_queries() {
         let (out, log) = run(vec![1], |r| {
             let body = if r.path_and_query == "/graphql" {

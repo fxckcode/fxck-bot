@@ -109,9 +109,9 @@ impl Summarizer for AcpAgent {
 #[async_trait]
 impl Agent for AcpAgent {
     async fn ask(&self, instructions: &str, data: &str) -> Result<String, PortError> {
-        let prompt =
-            format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}");
-        let reply = self.ask_with_timeout(&prompt, REVIEW_TIMEOUT).await?;
+        let reply = self
+            .ask_with_timeout(&agent_prompt(instructions, data), REVIEW_TIMEOUT)
+            .await?;
         if is_quota_notice(&reply) {
             return Err(PortError(QUOTA_EXHAUSTED.into()));
         }
@@ -119,14 +119,29 @@ impl Agent for AcpAgent {
     }
 }
 
+fn agent_prompt(instructions: &str, data: &str) -> String {
+    format!("{instructions}\nDo not use tools. Use only the PR data below.\n\n{data}")
+}
+
 /// Some agents end a turn normally with a notice instead of reporting an error.
-/// Every real answer is a JSON object.
+/// Every real answer is a JSON object, and a notice says the limit was hit,
+/// so a plain answer that only mentions a quota is not one.
 fn is_quota_notice(reply: &str) -> bool {
+    const LIMITS: [&str; 3] = ["quota", "usage limit", "rate limit"];
+    const HIT: [&str; 8] = [
+        "reached",
+        "exceeded",
+        "exhausted",
+        "resets in",
+        "hit your",
+        "hit the",
+        "ran out",
+        "out of quota",
+    ];
     let text = reply.to_lowercase();
     !text.contains('{')
-        && ["quota", "usage limit", "rate limit"]
-            .iter()
-            .any(|notice| text.contains(notice))
+        && LIMITS.iter().any(|limit| text.contains(limit))
+        && HIT.iter().any(|hit| text.contains(hit))
 }
 
 const PROMPT_ID: u64 = 3;
@@ -354,7 +369,14 @@ mod tests {
         ] {
             assert!(is_quota_notice(notice), "{notice}");
         }
-        for answer in [r#"{"summary": "Adds a quota check"}"#, "Looks fine", ""] {
+        for answer in [
+            r#"{"summary": "Adds a quota check"}"#,
+            "Looks fine",
+            "",
+            "The quota check in this change looks correct.",
+            "Adds a rate limit to the login endpoint.",
+            "The white quota badge is out of scope here.",
+        ] {
             assert!(!is_quota_notice(answer), "{answer}");
         }
     }
@@ -380,11 +402,7 @@ mod tests {
                 body: String::new(),
                 diff: "+hello\n".into(),
             };
-            let prompt = format!(
-                "{}\nDo not use tools.\n{}",
-                system_prompt(),
-                build_user_prompt(&input)
-            );
+            let prompt = agent_prompt(&system_prompt(), &build_user_prompt(&input));
             let err = timeout(
                 Duration::from_secs(5),
                 agent.ask_with_timeout(&prompt, Duration::from_secs(1)),

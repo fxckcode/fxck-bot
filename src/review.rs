@@ -15,6 +15,7 @@ use crate::card::{Card, Tone};
 use crate::diff::{NumberedDiff, Place};
 use crate::failure::{self, Failure};
 use crate::github_api::check_repo;
+use crate::lang::{Lang, Text};
 use crate::open_prs::plain;
 use crate::ports::{
     Agent, Event, FoundProblem, InstallationTokens, Installations, LineComment, NewReview,
@@ -76,10 +77,21 @@ enum Severity {
 
 impl Severity {
     fn name(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::Major => "major",
-            Self::Minor => "minor",
+        self.named(Lang::En, 1)
+    }
+
+    /// Lowercase, as in "2 critical" or "2 críticos".
+    fn named(self, lang: Lang, n: usize) -> &'static str {
+        match (self, lang, n) {
+            (Self::Critical, Lang::En, _) => "critical",
+            (Self::Major, Lang::En, _) => "major",
+            (Self::Minor, Lang::En, _) => "minor",
+            (Self::Critical, Lang::Es, 1) => "crítico",
+            (Self::Critical, Lang::Es, _) => "críticos",
+            (Self::Major, Lang::Es, 1) => "mayor",
+            (Self::Major, Lang::Es, _) => "mayores",
+            (Self::Minor, Lang::Es, 1) => "menor",
+            (Self::Minor, Lang::Es, _) => "menores",
         }
     }
 
@@ -244,16 +256,21 @@ fn inert(text: &str) -> String {
     out
 }
 
-/// "1 critical, 2 minor", or "no problems found".
+/// "1 critical, 2 minor", or "no problems found". GitHub always gets English.
 fn counts(findings: &[Finding]) -> String {
+    counts_in(findings, Lang::En)
+}
+
+fn counts_in(findings: &[Finding], lang: Lang) -> String {
     let parts: Vec<_> = [Severity::Critical, Severity::Major, Severity::Minor]
         .into_iter()
         .map(|s| (findings.iter().filter(|f| f.severity == s).count(), s))
         .filter(|(n, _)| *n > 0)
-        .map(|(n, s)| format!("{n} {}", s.name()))
+        .map(|(n, s)| format!("{n} {}", s.named(lang, n)))
         .collect();
     if parts.is_empty() {
-        "no problems found".into()
+        lang.pick("no problems found", "no se encontraron problemas")
+            .into()
     } else {
         parts.join(", ")
     }
@@ -266,6 +283,8 @@ struct Context<'a> {
     truncated: bool,
     /// Whether the second check ran.
     checked: bool,
+    /// Whether findings go on their lines. Without it they are all listed in the body.
+    inline: bool,
 }
 
 fn build_review(context: Context, reply: &Reply) -> NewReview {
@@ -282,7 +301,7 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
         let title = format!("**{}: {}**", f.severity.title(), inert(&one_line(&f.title)));
         let failure = inert(f.failure.trim());
         let fix = inert(f.fix.trim());
-        match f.line {
+        match f.line.filter(|_| context.inline) {
             Some(line) => comments.push(LineComment {
                 path: f.path.clone(),
                 line,
@@ -290,12 +309,13 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
             }),
             None => {
                 let place = one_line(&f.path).replace('`', "");
+                let place = match f.line {
+                    Some(line) => format!("`{place}:{line}`"),
+                    None => format!("`{place}`, removed code"),
+                };
                 let code = one_line(&f.evidence).replace('`', "");
                 let text = format!("{failure}\n\n**Fix:** {fix}").replace('\n', "\n  ");
-                let _ = writeln!(
-                    elsewhere,
-                    "- {title} (`{place}`, removed code)\n\n  `{code}`\n\n  {text}"
-                );
+                let _ = writeln!(elsewhere, "- {title} ({place})\n\n  `{code}`\n\n  {text}");
             }
         }
     }
@@ -311,6 +331,11 @@ fn build_review(context: Context, reply: &Reply) -> NewReview {
     }
     if context.truncated {
         body.push_str("\nThe diff was too large, so only the first part was reviewed.\n");
+    }
+    if !context.inline && !reply.findings.is_empty() {
+        body.push_str(
+            "\nThe branch changed while this review was running, so the findings are listed here instead of on their lines.\n",
+        );
     }
     NewReview {
         commit: context.commit,
@@ -369,6 +394,31 @@ pub enum ReviewError {
 }
 
 impl ReviewError {
+    /// What the Discord user reads.
+    pub fn text(&self, lang: Lang) -> String {
+        match (self, lang) {
+            (_, Lang::En) => self.to_string(),
+            (Self::UnknownAgent, Lang::Es) => "Ese agente no está configurado.".into(),
+            (Self::Busy, Lang::Es) => {
+                "Ya hay dos reviews en curso. Vuelve a intentarlo en unos minutos.".into()
+            }
+            (Self::NotInstalled, Lang::Es) => {
+                "La GitHub App no está instalada en ese repositorio. Instálala allí primero.".into()
+            }
+            (Self::NotFound, Lang::Es) => "Ese pull request no existe.".into(),
+            (Self::EmptyDiff, Lang::Es) => {
+                "Ese pull request no tiene cambios de texto que revisar.".into()
+            }
+            (Self::Agent(err), Lang::Es) => format!(
+                "El agente no pudo terminar: {} No se publicó nada.",
+                agent_failure_es(&err.0)
+            ),
+            (Self::Github(_), Lang::Es) => {
+                "GitHub no aceptó una petición. Revisa los logs del bot.".into()
+            }
+        }
+    }
+
     /// What the history keeps about it.
     fn failure(&self) -> Failure {
         match self {
@@ -378,6 +428,30 @@ impl ReviewError {
             Self::UnknownAgent | Self::Busy => failure::UNKNOWN,
             Self::Agent(err) | Self::Github(err) => Failure::of(None, &err.0),
         }
+    }
+}
+
+/// Why an agent stopped, for Spanish readers. The adapters' own messages are English.
+fn agent_failure_es(message: &str) -> &'static str {
+    if message.contains("access denied") {
+        return "El proveedor negó el acceso. Revisa a qué modelos tiene acceso la cuenta.";
+    }
+    if message.contains("unavailable") {
+        return "El proveedor no está disponible. Reinténtalo más tarde.";
+    }
+    match Failure::of(None, message).kind {
+        "anthropic_auth" => "Anthropic rechazó la API key. Revisa ANTHROPIC_API_KEY.",
+        "anthropic_rate" | "agent_rate" => {
+            "El proveedor limitó las peticiones. Espera unos minutos y reinténtalo."
+        }
+        "anthropic_down" => "Anthropic no respondió. Reinténtalo más tarde.",
+        "anthropic_refused" => "Anthropic no aceptó la petición. Revisa el modelo y el crédito.",
+        "model_reply" => "No se pudo usar la respuesta del modelo. Reinténtalo.",
+        "agent_auth" => "El agente necesita iniciar sesión con el usuario que corre el bot.",
+        "quota" => "El agente se quedó sin cuota. Espera a que se renueve o usa otro agente.",
+        "agent_timeout" => "El agente tardó demasiado. Reinténtalo o usa otro agente.",
+        "agent_missing" => "El agente no pudo arrancar. Revisa que su comando esté instalado.",
+        _ => "El agente se detuvo antes de terminar. Revisa los logs del bot.",
     }
 }
 
@@ -445,7 +519,8 @@ fn took(seconds: i64) -> String {
 }
 
 impl Reviewed {
-    pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64) -> Card {
+    pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64, lang: Lang) -> Card {
+        let t = |en, es| lang.pick(en, es);
         let worst = self.findings.iter().map(|f| f.severity).min();
         let tone = match worst {
             Some(Severity::Critical) => Tone::Bad,
@@ -453,7 +528,11 @@ impl Reviewed {
             Some(Severity::Minor) => Tone::Notice,
             None => Tone::Good,
         };
-        let mut text = format!("**{agent}** finished: {}\n\n", counts(&self.findings));
+        let mut text = format!(
+            "**{agent}** {}: {}\n\n",
+            t("finished", "terminó"),
+            counts_in(&self.findings, lang)
+        );
         for f in self.findings.iter().take(CHAT_FINDINGS) {
             let mark = match f.severity {
                 Severity::Critical => "🔴",
@@ -463,36 +542,48 @@ impl Reviewed {
             let _ = writeln!(
                 text,
                 "{mark} **{}** · {}\n-# {}",
-                f.severity.name(),
+                f.severity.named(lang, 1),
                 plain(&f.title),
                 plain(&f.location())
             );
         }
         if self.findings.len() > CHAT_FINDINGS {
             let more = self.findings.len() - CHAT_FINDINGS;
-            let _ = writeln!(text, "…and {more} more in the review");
+            let _ = writeln!(
+                text,
+                "{} {more} {}",
+                t("…and", "…y"),
+                t("more in the review", "más en la review")
+            );
         }
-        let mut footer = format!("Took {}", took(seconds));
+        let mut footer = format!("{} {}", t("Took", "Tardó"), took(seconds));
         if self.discarded > 0 {
-            let _ = write!(footer, " · {} discarded without proof", self.discarded);
+            let discarded = t("discarded without proof", "descartados sin prueba");
+            let _ = write!(footer, " · {} {discarded}", self.discarded);
         }
-        Card::new(tone, format!("Review of {}#{}", pr.repo, pr.number), text)
+        let title = format!("{} {}#{}", t("Review of", "Review de"), pr.repo, pr.number);
+        Card::new(tone, title, text)
             .footer(footer)
-            .link("Open the review", &self.url)
+            .link(t("Open the review", "Abrir la review"), &self.url)
     }
 }
 
 /// A checklist of the steps, redrawn as the review advances.
-pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card {
+pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64, lang: Lang) -> Card {
+    let t = |en, es| lang.pick(en, es);
     let check = match stage {
-        Stage::Checking(_) => stage.doing(),
-        _ => "trying to refute the findings".into(),
+        Stage::Checking(_) => stage.doing(lang),
+        _ => t(
+            "trying to refute the findings",
+            "intentando refutar los hallazgos",
+        )
+        .into(),
     };
     let steps = [
-        (0, Stage::Reading.doing()),
-        (1, Stage::Reviewing.doing()),
+        (0, Stage::Reading.doing(lang)),
+        (1, Stage::Reviewing.doing(lang)),
         (2, check),
-        (3, Stage::Publishing.doing()),
+        (3, Stage::Publishing.doing(lang)),
     ];
     let now = match stage {
         Stage::Reading => 0,
@@ -500,7 +591,7 @@ pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card 
         Stage::Checking(_) => 2,
         Stage::Publishing => 3,
     };
-    let mut text = format!("**{agent}** started <t:{since}:R>\n\n");
+    let mut text = format!("**{agent}** {} <t:{since}:R>\n\n", t("started", "empezó"));
     for (step, doing) in steps {
         let mut letters = doing.chars();
         let first = letters.next().map(|c| c.to_ascii_uppercase());
@@ -511,13 +602,15 @@ pub fn progress_card(agent: &str, pr: &PrRef, stage: Stage, since: i64) -> Card 
             Ordering::Greater => writeln!(text, "▫️ {name}"),
         };
     }
-    let title = format!("Reviewing {}#{}", pr.repo, pr.number);
-    Card::new(Tone::Info, title, text).footer("This can take a few minutes")
+    let title = format!("{} {}#{}", t("Reviewing", "Revisando"), pr.repo, pr.number);
+    let footer = t("This can take a few minutes", "Puede tardar unos minutos");
+    Card::new(Tone::Info, title, text).footer(footer)
 }
 
-pub fn failed_card(pr: &PrRef, err: &ReviewError) -> Card {
-    let title = format!("Could not review {}#{}", pr.repo, pr.number);
-    Card::new(Tone::Bad, title, err.to_string())
+pub fn failed_card(pr: &PrRef, err: &ReviewError, lang: Lang) -> Card {
+    let could_not = lang.pick("Could not review", "No se pudo revisar");
+    let title = format!("{could_not} {}#{}", pr.repo, pr.number);
+    Card::new(Tone::Bad, title, err.text(lang))
 }
 
 /// Name and command line of each agent, from a JSON object.
@@ -649,28 +742,44 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
             reply.summary = "No problem could be shown with code from this change.".into();
         }
         let discarded = claimed - reply.findings.len();
-        let review = build_review(
-            Context {
-                agent,
-                commit: details.head_sha,
-                truncated: full.len() > MAX_DIFF_CHARS,
-                checked,
-            },
-            &reply,
-        );
+        let context = |inline| Context {
+            agent,
+            commit: details.head_sha.clone(),
+            truncated: full.len() > MAX_DIFF_CHARS,
+            checked,
+            inline,
+        };
+        let review = build_review(context(true), &reply);
         stage(Stage::Publishing);
         // The agent may take minutes: the token comes from the cache, refreshed if needed.
         let token = self.app.token(installation).await?;
-        let url = self
-            .api
-            .submit_review(&token, repo, number, &review)
-            .await?;
+        let url = match self.api.submit_review(&token, repo, number, &review).await {
+            // A push during the review can move the lines out of the diff. GitHub then
+            // rejects the whole review, so nothing was published and sending it again is safe.
+            Err(err) if is_rejected(&err) && !review.comments.is_empty() => {
+                tracing::warn!(
+                    repo,
+                    number,
+                    "line comments rejected, publishing them in the body"
+                );
+                let review = build_review(context(false), &reply);
+                self.api
+                    .submit_review(&token, repo, number, &review)
+                    .await?
+            }
+            result => result?,
+        };
         Ok(Reviewed {
             url,
             findings: reply.findings,
             discarded,
         })
     }
+}
+
+/// GitHub's answer when a review comments on a line that is not in the pull request's diff.
+fn is_rejected(err: &PortError) -> bool {
+    err.0.starts_with("github returned 422")
 }
 
 #[async_trait]
@@ -709,8 +818,11 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
         let result = self.run(agent, model.as_ref(), pr, &stage).await;
         trail.finish(&result);
         job.finish(match &result {
-            Ok(done) => Ok((counts(&done.findings), done.url.clone())),
-            Err(err) => Err(err.to_string()),
+            Ok(done) => Ok((
+                Text::new(counts(&done.findings), counts_in(&done.findings, Lang::Es)),
+                done.url.clone(),
+            )),
+            Err(err) => Err(Text::new(err.text(Lang::En), err.text(Lang::Es))),
         });
         result
     }
@@ -843,6 +955,7 @@ mod tests {
             commit: "abc".into(),
             truncated,
             checked,
+            inline: true,
         };
         let reply = Reply {
             summary: "Adds things.".into(),
@@ -970,7 +1083,7 @@ mod tests {
             findings: vec![finding(Severity::Critical, "Bad *thing*")],
             discarded: 2,
         };
-        let card = done.card("codex", &pr(), 75);
+        let card = done.card("codex", &pr(), 75, Lang::En);
         assert_eq!(
             (card.tone, card.title.as_str()),
             (Tone::Bad, "Review of o/r#2")
@@ -983,26 +1096,76 @@ mod tests {
         assert_eq!(card.buttons.len(), 1);
 
         done.findings = vec![finding(Severity::Minor, "t"); 10];
-        let card = done.card("codex", &pr(), 5);
+        let card = done.card("codex", &pr(), 5, Lang::En);
         assert_eq!(card.tone, Tone::Notice);
         assert!(card.text.ends_with("\n…and 2 more in the review\n"));
 
         done.findings.clear();
         done.discarded = 0;
-        let card = done.card("codex", &pr(), 5);
+        let card = done.card("codex", &pr(), 5, Lang::En);
         assert_eq!((card.tone, card.footer.as_str()), (Tone::Good, "Took 5 s"));
         assert!(card.text.contains("no problems found"));
     }
 
     #[test]
     fn the_progress_card_marks_done_current_and_next_steps() {
-        let text = |stage| progress_card("agy", &pr(), stage, 9).text;
+        let text = |stage| progress_card("agy", &pr(), stage, 9, Lang::En).text;
         assert_eq!(
             text(Stage::Checking(3)),
             "**agy** started <t:9:R>\n\n✅ Reading the pull request\n✅ Looking for problems\n\
              ⏳ **Trying to refute 3 findings**\n▫️ Publishing on GitHub\n"
         );
         assert!(text(Stage::Reading).contains("⏳ **Reading the pull request**\n▫️ Looking"));
+    }
+
+    #[test]
+    fn discord_cards_speak_spanish_but_github_reviews_stay_in_english() {
+        let progress = progress_card("agy", &pr(), Stage::Checking(3), 9, Lang::Es);
+        assert_eq!(progress.title, "Revisando o/r#2");
+        assert_eq!(
+            progress.text,
+            "**agy** empezó <t:9:R>\n\n✅ Leyendo el pull request\n✅ Buscando problemas\n\
+             ⏳ **Intentando refutar 3 hallazgos**\n▫️ Publicando en GitHub\n"
+        );
+
+        let done = Reviewed {
+            url: "https://x/review".into(),
+            findings: vec![finding(Severity::Critical, "t"); 2],
+            discarded: 1,
+        };
+        let card = done.card("codex", &pr(), 75, Lang::Es);
+        assert_eq!(card.title, "Review de o/r#2");
+        assert!(
+            card.text
+                .starts_with("**codex** terminó: 2 críticos\n\n🔴 **crítico** · t")
+        );
+        assert_eq!(card.footer, "Tardó 1 min 15 s · 1 descartados sin prueba");
+
+        let quota = ReviewError::Agent(PortError(crate::acp::QUOTA_EXHAUSTED.into()));
+        assert_eq!(
+            quota.text(Lang::Es),
+            "El agente no pudo terminar: El agente se quedó sin cuota. \
+             Espera a que se renueve o usa otro agente. No se publicó nada."
+        );
+
+        let denied = ReviewError::Agent(PortError(
+            "ACP provider access denied; check the account's model access".into(),
+        ));
+        assert!(
+            denied
+                .text(Lang::Es)
+                .contains("Revisa a qué modelos tiene acceso")
+        );
+
+        let failed = failed_card(&pr(), &ReviewError::NotFound, Lang::Es);
+        assert_eq!(failed.text, "Ese pull request no existe.");
+        assert_eq!(
+            failed_card(&pr(), &ReviewError::NotFound, Lang::En).text,
+            "That pull request does not exist."
+        );
+
+        let review = draft(vec![finding(Severity::Critical, "t")], false, true);
+        assert!(review.body.contains("**Findings:** 1 critical"));
     }
 
     // ---- Service ----
@@ -1030,6 +1193,9 @@ mod tests {
     struct FakeApi {
         missing: bool,
         diff: &'static str,
+        /// Answers every review with line comments like GitHub does after a push.
+        stale_lines: bool,
+        /// Every review it was asked to publish, including the rejected ones.
         sent: Mutex<Vec<NewReview>>,
     }
 
@@ -1059,6 +1225,9 @@ mod tests {
             review: &NewReview,
         ) -> Result<String, PortError> {
             self.sent.lock().unwrap().push(review.clone());
+            if self.stale_lines && !review.comments.is_empty() {
+                return Err(PortError("github returned 422 Unprocessable Entity".into()));
+            }
             Ok("https://x/review".into())
         }
     }
@@ -1176,6 +1345,75 @@ mod tests {
             let unchecked = sent[0].body.contains("not double-checked");
             assert_eq!(unchecked, summary == "S");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_line_comments_are_published_once_in_the_body() {
+        let stale = FakeApi {
+            stale_lines: true,
+            ..with_diff()
+        };
+        let (service, api) = service(Some(5), stale, REPLY, CONFIRMED);
+        let done = review(&service, "codex").await.unwrap();
+        assert_eq!(
+            (done.url.as_str(), done.findings.len()),
+            ("https://x/review", 1)
+        );
+        let sent = api.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "one rejected attempt, then one review");
+        assert_eq!(sent[0].comments.len(), 1);
+        assert!(sent[1].comments.is_empty());
+        assert_eq!(sent[1].commit, "abc");
+        assert!(sent[1].body.contains("**Major: T** (`a.rs:1`)"));
+        assert!(
+            sent[1]
+                .body
+                .contains("listed here instead of on their lines")
+        );
+        assert!(!sent[0].body.contains("listed here instead"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_publishing_errors_are_not_retried() {
+        struct Denied(Mutex<usize>);
+
+        #[async_trait]
+        impl ReviewApi for Denied {
+            async fn details(
+                &self,
+                t: &str,
+                r: &str,
+                n: u64,
+            ) -> Result<Option<PrDetails>, PortError> {
+                with_diff().details(t, r, n).await
+            }
+            async fn review_diff(&self, _t: &str, _r: &str, _n: u64) -> Result<String, PortError> {
+                Ok(DIFF.into())
+            }
+            async fn submit_review(
+                &self,
+                _t: &str,
+                _r: &str,
+                _n: u64,
+                _review: &NewReview,
+            ) -> Result<String, PortError> {
+                *self.0.lock().unwrap() += 1;
+                Err(PortError("github returned 403 Forbidden".into()))
+            }
+        }
+
+        let api = Arc::new(Denied(Mutex::new(0)));
+        let agent: Arc<dyn Agent> = Arc::new(FakeAgent(REPLY, CONFIRMED));
+        let service = ReviewService::new(
+            Arc::new(FakeApp(Some(5))),
+            api.clone(),
+            BTreeMap::from([("codex".to_owned(), agent)]),
+            Activity::new(),
+            Arc::new(crate::ports::NoHistory),
+        );
+        let err = review(&service, "codex").await.unwrap_err();
+        assert!(matches!(err, ReviewError::Github(_)));
+        assert_eq!(*api.0.lock().unwrap(), 1);
     }
 
     #[tokio::test(start_paused = true)]

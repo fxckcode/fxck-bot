@@ -1,7 +1,7 @@
 //! Finds out whether a newer release exists, and says so once in Discord.
 //! Nothing is installed: that is left to whoever runs the bot.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::card::{Card, Tone};
@@ -71,6 +71,23 @@ pub struct Announcer {
     current: &'static str,
 }
 
+// Shutdown can drop the post future before it returns a result.
+struct PendingNotice<'a> {
+    file: &'a Path,
+    previous: &'a str,
+    delivered: bool,
+}
+
+impl Drop for PendingNotice<'_> {
+    fn drop(&mut self) {
+        if !self.delivered
+            && let Err(err) = write_private(self.file, self.previous.as_bytes())
+        {
+            tracing::error!("this release will not be announced: {err:#}");
+        }
+    }
+}
+
 impl Announcer {
     pub fn new(file: PathBuf, current: &'static str) -> Self {
         Self { file, current }
@@ -96,11 +113,14 @@ impl Announcer {
             tracing::warn!("new release not announced, it could not be remembered: {err:#}");
             return;
         }
-        if let Err(err) = channel.post(self.card(&latest)).await {
-            tracing::warn!(%err, "new release not announced, it will be tried again");
-            if let Err(err) = write_private(&self.file, before.as_bytes()) {
-                tracing::error!("this release will not be announced: {err:#}");
-            }
+        let mut notice = PendingNotice {
+            file: &self.file,
+            previous: &before,
+            delivered: false,
+        };
+        match channel.post(self.card(&latest)).await {
+            Ok(()) => notice.delivered = true,
+            Err(err) => tracing::warn!(%err, "new release not announced, it will be tried again"),
         }
     }
 
@@ -132,7 +152,6 @@ mod tests {
     use axum::routing::get;
     use tokio::net::TcpListener;
 
-    use std::path::Path;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -264,6 +283,36 @@ mod tests {
         announcer.announce(found("0.2.0"), &down).await;
         announcer.announce(found("0.2.0"), &up).await;
         assert_eq!(up.posted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_post_allows_retry_after_restart() {
+        struct PendingChannel;
+
+        #[async_trait]
+        impl Channel for PendingChannel {
+            async fn post(&self, _: Card) -> Result<(), PortError> {
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("announced-release");
+        let channel = FakeChannel::default();
+        let mut first = announcer(&file);
+        first.announce(found("0.2.0"), &channel).await;
+        {
+            let post = first.announce(found("0.3.0"), &PendingChannel);
+            tokio::pin!(post);
+            assert!(futures_util::poll!(post).is_pending());
+        }
+
+        let mut restarted = announcer(&file);
+        restarted.announce(found("0.2.0"), &channel).await;
+        restarted.announce(found("0.3.0"), &channel).await;
+        let posted = channel.posted.lock().unwrap();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1].title, "fxck-bot 0.3.0 is out");
     }
 
     #[tokio::test]

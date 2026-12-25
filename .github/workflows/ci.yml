@@ -39,8 +39,10 @@ jobs:
         run: cargo test --locked redis_adapters -- --ignored
         env:
           REDIS_URL: redis://127.0.0.1:6379
-      - name: Build Docker image
-        run: docker build .
+      - name: Run the image from a clean Compose directory
+        run: |
+          docker build -t ghcr.io/fxckcode/fxck-bot:ci .
+          bash tests/release_image.sh ci
 
   windows-acp:
     runs-on: windows-latest

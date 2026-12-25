@@ -16,7 +16,7 @@
 
 No Docker, Redis, public address or `.env` file needed.
 
-1. Download `fxck-bot` for your system from [Releases](https://github.com/fxckcode/fxck-bot/releases), or build it with `cargo install --locked --git https://github.com/fxckcode/fxck-bot`.
+1. Check [Releases](https://github.com/fxckcode/fxck-bot/releases) for a [verified download](docs/releases.md#binaries). Until the first release, build with `cargo install --locked --git https://github.com/fxckcode/fxck-bot`.
 2. Run it from a terminal. On macOS and Linux, run `chmod +x` on the file first. The downloads are not code-signed, so Windows and macOS may warn before the first run.
 3. Open the setup link it prints. Only that link works, and only on this computer.
 4. Choose the Anthropic API or a signed-in ACP agent, set a dashboard password, then create the GitHub App with one click and install it on your repositories.
@@ -28,8 +28,8 @@ Settings are saved in `%APPDATA%\fxck-bot` (Windows) or `~/.config/fxck-bot` (ma
 ## Run it on a server
 
 1. Register a GitHub App using the permissions in [Register a GitHub App](#register-a-github-app).
-2. Copy `.env.example` to `.env`, fill in the required values, and place the app key at `./github-app.pem`.
-3. Run `docker compose pull && docker compose up -d` to use the published image, or `docker compose up -d --build` to build this checkout. See [Releases and updates](docs/releases.md).
+2. For a published version, [download just the Compose and environment files](docs/releases.md#install-from-the-image). Until the first release, use a source checkout. Fill in `.env` and place the app key at `./github-app.pem` (readable by container UID 10001).
+3. Run `docker compose pull && docker compose up -d --no-build --pull never --wait` for the image, or `docker compose up -d --build` from source. Check `curl -fsS http://127.0.0.1:3000/ready`.
 4. Put an HTTPS reverse proxy in front of `127.0.0.1:3000` and configure the app webhook as `https://<host>/webhook`.
 5. Install the app on a sandbox repository and open a test pull request.
 

@@ -54,8 +54,12 @@ assert params["prompt"][0]["type"] == "text"
 prompt = params["prompt"][0]["text"]
 assert "ONLY a JSON object" in prompt
 assert "Do not use tools" in prompt
-assert "<title>Add hello</title>" in prompt
-assert "+hello\n" in prompt
+if sys.argv[1] == "stall review":
+    assert "<title>The title</title>" in prompt
+    assert "    2  two" in prompt
+else:
+    assert "<title>Add hello</title>" in prompt
+    assert "+hello\n" in prompt
 
 if sys.argv[1] in ("provider quota", "provider rate", "provider auth", "provider unknown"):
     data = {
@@ -68,7 +72,7 @@ if sys.argv[1] in ("provider quota", "provider rate", "provider auth", "provider
     send(id=request_id, error={"code": -32603, "message": "private detail", "data": data})
     sys.exit(0)
 
-if sys.argv[1] in ("cancel prompt", "ignore cancel"):
+if sys.argv[1] in ("cancel prompt", "ignore cancel", "stall review"):
     update = '{"jsonrpc":"2.0","method":"session/update","params":{}}'
     if sys.argv[1] == "cancel prompt":
         print(update[:20], end="", flush=True)
@@ -79,7 +83,7 @@ if sys.argv[1] in ("cancel prompt", "ignore cancel"):
     }
     marker = Path(sys.argv[2])
     marker.write_text("cancel received")
-    if sys.argv[1] == "ignore cancel":
+    if sys.argv[1] != "cancel prompt":
         time.sleep(30)
     else:
         print(update[20:], flush=True)

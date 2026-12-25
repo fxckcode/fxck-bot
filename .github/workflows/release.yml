@@ -113,6 +113,8 @@ jobs:
 
   publish:
     needs: [binaries, image]
+    outputs:
+      release_id: ${{ steps.published.outputs.release_id }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -138,3 +140,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$VERSION" --draft=false --latest --repo "$GITHUB_REPOSITORY"
+      - name: Identify the published release
+        id: published
+        if: vars.COMMUNITY_CHANGELOG_CHANNEL_ID != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  # Publishing with GITHUB_TOKEN does not trigger release: published.
+  community:
+    needs: publish
+    if: needs.publish.outputs.release_id != ''
+    uses: ./.github/workflows/community.yml
+    with:
+      release_id: ${{ needs.publish.outputs.release_id }}
+    secrets:
+      COMMUNITY_BOT_TOKEN: ${{ secrets.COMMUNITY_BOT_TOKEN }}

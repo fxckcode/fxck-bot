@@ -86,7 +86,9 @@ test('Triage issues link to issues in activity and delivery details', async () =
     '/api/deliveries/delivery-id': issue,
   });
   const expected = ['https://github.com/owner/example.repo/issues/42'];
-  assert.deepEqual(githubLinks(pages.Activity({ params: new URLSearchParams() })), expected);
+  const activity = pages.Activity({ params: new URLSearchParams() });
+  assert.ok([...render(activity)].some((node) => node.type === 'th' && node.props.children === 'Issue or PR'));
+  assert.deepEqual(githubLinks(activity), expected);
   const detail = pages.Delivery({ id: 'delivery-id' });
   assert.deepEqual(githubLinks(detail), expected);
   assert.ok([...render(detail)].includes('See the issue'));

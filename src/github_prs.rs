@@ -17,9 +17,9 @@ use crate::ports::{
 /// Repositories asked for in one GraphQL call.
 const REPOS_PER_QUERY: usize = 50;
 
-const QUERY: &str = "query($ids:[ID!]!,$bot:String!){nodes(ids:$ids){... on Repository{nameWithOwner \
+const QUERY: &str = "query($ids:[ID!]!,$bot:String!,$ci:Boolean!){nodes(ids:$ids){... on Repository{nameWithOwner \
     pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:ASC}){totalCount \
-    nodes{number title url isDraft createdAt author{login} statusCheckRollup{state} \
+    nodes{number title url isDraft createdAt author{login} statusCheckRollup @include(if:$ci){state} \
     headRefOid reviews(last:1,author:$bot){nodes{url submittedAt commit{oid}}}}}}}}";
 
 pub struct GithubOpenPrs<A> {
@@ -27,7 +27,7 @@ pub struct GithubOpenPrs<A> {
     api: Arc<GithubRest>,
 }
 
-impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
+impl<A: InstallationTokens> GithubOpenPrs<A> {
     pub fn new(app: Arc<A>, api: Arc<GithubRest>) -> Self {
         Self { app, api }
     }
@@ -51,33 +51,54 @@ impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
         Ok(ids)
     }
 
-    async fn query(&self, token: &str, ids: &[String]) -> Result<Vec<RepoPrs>, PortError> {
-        let body = json!({"query": QUERY, "variables": {"ids": ids, "bot": self.api.bot_login()}});
+    async fn query(
+        &self,
+        token: &str,
+        ids: &[String],
+        ci: bool,
+    ) -> Result<Vec<RepoPrs>, PortError> {
+        let body = json!({"query": QUERY, "variables": {"ids": ids, "bot": self.api.bot_login(), "ci": ci}});
         let reply: GraphqlReply = GithubRest::send(self.api.graphql(token, &body))
             .await?
             .json()
             .await
             .map_err(|_| PortError("github pull requests not understood".into()))?;
-        // Reading CI results needs its own permission. Without it the PRs are still useful.
-        let only_ci_denied = reply
-            .errors
-            .iter()
-            .all(|e| e.path.iter().any(|p| p == "statusCheckRollup"));
-        match reply.data {
-            Some(data) if only_ci_denied => {
-                data.nodes.into_iter().flatten().map(repo_prs).collect()
+        let failed = || PortError("github graphql query failed".into());
+        let mut data = reply.data.ok_or_else(failed)?;
+        for error in reply.errors {
+            let [nodes, repo, pulls, items, pr, field, ..] = error.path.as_slice() else {
+                return Err(failed());
+            };
+            if nodes != "nodes"
+                || pulls != "pullRequests"
+                || items != "nodes"
+                || field != "statusCheckRollup"
+            {
+                return Err(failed());
             }
-            _ => Err(PortError("github graphql query failed".into())),
+            if let Some(Some(repo)) = data
+                .nodes
+                .get_mut(repo.as_u64().ok_or_else(failed)? as usize)
+                && let Some(pr) = repo
+                    .pull_requests
+                    .nodes
+                    .get_mut(pr.as_u64().ok_or_else(failed)? as usize)
+            {
+                pr.status_check_rollup = None;
+            }
         }
+        data.nodes
+            .into_iter()
+            .flatten()
+            .map(|r| repo_prs(r, ci))
+            .collect()
     }
-}
 
-impl<A: Installations + InstallationTokens> GithubOpenPrs<A> {
     async fn installation_prs(&self, installation: i64) -> Result<Vec<RepoPrs>, PortError> {
-        let token = self.app.token(installation).await?;
+        let (token, ci) = self.app.token_with_ci(installation).await?;
         let mut repos = Vec::new();
         for ids in self.repository_ids(&token).await?.chunks(REPOS_PER_QUERY) {
-            repos.extend(self.query(&token, ids).await?);
+            repos.extend(self.query(&token, ids, ci).await?);
         }
         Ok(repos)
     }
@@ -206,8 +227,8 @@ struct Rollup {
     state: String,
 }
 
-fn repo_prs(repo: Repository) -> Result<RepoPrs, PortError> {
-    let prs = repo.pull_requests.nodes.into_iter().map(open_pr);
+fn repo_prs(repo: Repository, ci: bool) -> Result<RepoPrs, PortError> {
+    let prs = repo.pull_requests.nodes.into_iter().map(|p| open_pr(p, ci));
     Ok(RepoPrs {
         repo: repo.name_with_owner,
         total: repo.pull_requests.total_count,
@@ -215,7 +236,7 @@ fn repo_prs(repo: Repository) -> Result<RepoPrs, PortError> {
     })
 }
 
-fn open_pr(pr: PullRequest) -> Result<OpenPr, PortError> {
+fn open_pr(pr: PullRequest, ci: bool) -> Result<OpenPr, PortError> {
     let unix = |date: &str| {
         OffsetDateTime::parse(date, &Rfc3339)
             .map(OffsetDateTime::unix_timestamp)
@@ -242,7 +263,12 @@ fn open_pr(pr: PullRequest) -> Result<OpenPr, PortError> {
         draft: pr.is_draft,
         created_at: unix(&pr.created_at)?,
         last_review,
-        ci: match pr.status_check_rollup.as_ref().map(|r| r.state.as_str()) {
+        ci: match pr
+            .status_check_rollup
+            .as_ref()
+            .filter(|_| ci)
+            .map(|r| r.state.as_str())
+        {
             Some("SUCCESS") => CiState::Passing,
             Some("FAILURE" | "ERROR") => CiState::Failing,
             Some("PENDING" | "EXPECTED") => CiState::Pending,
@@ -271,6 +297,10 @@ mod tests {
 
     #[async_trait]
     impl InstallationTokens for FakeApp {
+        async fn token_with_ci(&self, id: i64) -> Result<(String, bool), PortError> {
+            Ok((self.token(id).await?, true))
+        }
+
         async fn token(&self, id: i64) -> Result<String, PortError> {
             Ok(format!("tok-{id}"))
         }
@@ -307,6 +337,54 @@ mod tests {
                 json!({"repositories": [{"node_id": "R1"}]})
             };
             (StatusCode::OK, body.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn ci_permission_matrix_keeps_all_prs_and_requires_both_grants() {
+        use crate::github_auth::{AccessTokenResponse, AuthError, TokenCache, TokenSource};
+
+        struct Source(serde_json::Value);
+        #[async_trait]
+        impl TokenSource for Source {
+            async fn fetch(&self, _: i64) -> Result<AccessTokenResponse, AuthError> {
+                Ok(
+                    serde_json::from_value(json!({"token": "fake", "permissions": self.0}))
+                        .unwrap(),
+                )
+            }
+        }
+
+        let prs = vec![
+            pr(1, json!({"state": "PENDING"})),
+            pr(2, json!({"state": "SUCCESS"})),
+            pr(3, json!({"state": "FAILURE"})),
+        ];
+        let nodes = [repo("o/ci", prs), repo("o/none", vec![pr(4, json!(null))])];
+        let (base, log) = mock(one_repo(json!({"data": {"nodes": nodes}}))).await;
+        let api = Arc::new(GithubRest::new(&base, "b[bot]").unwrap());
+        for (permissions, allowed) in [
+            (json!({}), false),
+            (json!({"checks": "read"}), false),
+            (json!({"statuses": "read"}), false),
+            (json!({"checks": "read", "statuses": "read"}), true),
+            (json!({"checks": "write", "statuses": "write"}), true),
+            (json!(null), false),
+        ] {
+            let tokens = Arc::new(TokenCache::new(Source(permissions)));
+            let source = GithubOpenPrs::new(tokens, api.clone());
+            let repos = source.installation_prs(1).await.unwrap();
+            let log = log.lock().unwrap();
+            let body: serde_json::Value = serde_json::from_str(&log.last().unwrap().body).unwrap();
+            assert_eq!(body["variables"]["ci"], allowed);
+            let states: Vec<_> = repos[0].prs.iter().map(|p| p.ci).collect();
+            let expected = if allowed {
+                [CiState::Pending, CiState::Passing, CiState::Failing]
+            } else {
+                [CiState::Unknown; 3]
+            };
+            assert_eq!(states, expected);
+            assert_eq!(repos[1].prs[0].ci, CiState::Unknown);
         }
     }
 
@@ -409,6 +487,20 @@ mod tests {
         let log = log.lock().unwrap();
         let graphql = log.iter().filter(|r| r.path_and_query == "/graphql");
         assert_eq!((log.len(), graphql.count()), (5, 3));
+    }
+
+    #[tokio::test]
+    async fn a_rollup_error_overrides_success_only_for_the_affected_pr() {
+        let success = json!({"state": "SUCCESS"});
+        let prs = vec![pr(1, success.clone()), pr(2, success)];
+        let reply = json!({
+            "data": {"nodes": [repo("o/r", prs)]},
+            "errors": [{"path": ["nodes", 0, "pullRequests", "nodes", 1, "statusCheckRollup", "state"]}]
+        });
+        let (out, _) = run(vec![1], one_repo(reply)).await;
+        let repos = out.unwrap();
+        assert_eq!(repos[0].prs[0].ci, CiState::Passing);
+        assert_eq!(repos[0].prs[1].ci, CiState::Unknown);
     }
 
     #[tokio::test]

@@ -22,8 +22,9 @@ use fxck_bot::{
     ports::{Agent, DeliveryStore, JobQueue, NoHistory, QueueAdmin, Recorder, Summarizer},
     redis_adapters::{self, RedisQueue},
     review::{ReviewService, Reviews, parse_agents},
-    runner::{Runner, default_backoff},
+    runner::{JobHandler, Runner, default_backoff},
     setup,
+    triage::{RoutedWorker, Triage},
     webhook::{self, AppState},
     worker::Worker,
 };
@@ -244,7 +245,30 @@ async fn main() -> Result<()> {
 
     let tokens = Arc::new(TokenCache::new(source));
     let api = Arc::new(GithubRest::new(&github_api, &bot_login)?);
-    let worker = Arc::new(Worker {
+    let triage = optional_value("TRIAGE_REPOS", env("TRIAGE_REPOS"))?
+        .map(|repos| -> Result<_> {
+            anyhow::ensure!(!polls, "TRIAGE_REPOS requires webhooks");
+            let config = discord_config
+                .as_ref()
+                .context("TRIAGE_REPOS requires Discord")?;
+            let channel = required_env("TRIAGE_CHANNEL_ID")?.parse::<u64>()?;
+            anyhow::ensure!(channel > 0, "invalid TRIAGE_CHANNEL_ID");
+            let path = env_or("TRIAGE_DB_PATH", "triage.sqlite");
+            anyhow::ensure!(
+                !path.trim().is_empty() && path != ":memory:",
+                "triage requires a persistent database"
+            );
+            let service = Triage::new(
+                &repos,
+                rusqlite::Connection::open(path)?,
+                config.announcements(channel),
+                tokens.clone(),
+                api.clone(),
+            )?;
+            Ok((channel, Arc::new(service)))
+        })
+        .transpose()?;
+    let worker: Arc<dyn JobHandler> = Arc::new(Worker {
         tokens: tokens.clone(),
         api: api.clone(),
         summarizer,
@@ -274,6 +298,10 @@ async fn main() -> Result<()> {
         }
     };
     let state = AppState {
+        triage: triage
+            .as_ref()
+            .map(|(_, t)| Arc::new(t.repositories()))
+            .unwrap_or_default(),
         secret: Arc::from(webhook_secret.into_bytes()),
         store: store.clone(),
         history: recorder.clone(),
@@ -314,6 +342,15 @@ async fn main() -> Result<()> {
         tokio::spawn(poller.run(stopped(stop_rx.clone())))
     });
 
+    let worker: Arc<dyn JobHandler> = if let Some((_, service)) = &triage {
+        tokio::spawn(service.clone().daily());
+        Arc::new(RoutedWorker {
+            automatic: worker,
+            triage: service.clone(),
+        })
+    } else {
+        worker
+    };
     let runner = Runner {
         queue,
         store,
@@ -370,6 +407,7 @@ async fn main() -> Result<()> {
     let discord_task = discord_config.map(|config| {
         let activity = Activity::new();
         let features = discord::Features {
+            triage,
             reviews: agents.map(|agents| {
                 Arc::new(ReviewService::new(
                     tokens,

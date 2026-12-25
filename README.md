@@ -143,6 +143,43 @@ Only `/review` uses a model. The bot connects out to Discord, so it needs no pub
 
 A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
 
+#### Triage issues and pull requests (optional, webhooks only)
+
+Use a private channel whose members may see the configured repositories. Give the bot
+View Channel and Send Messages there. In the GitHub App, subscribe to **Issues**
+and **Pull request** events and grant read access to both for a read-only pilot.
+Keep the normal server settings, including the review backend for other repos.
+
+```dotenv
+TRIAGE_CHANNEL_ID=123456789012345678
+TRIAGE_REPOS='{"owner/project":"announce","owner/paused":"off"}'
+TRIAGE_DB_PATH=/data/triage.sqlite
+```
+
+Restart after configuration changes. Use lowercase names. **Unlisted repositories
+keep automatic PR comments and labels.** Listed repositories skip automatic and
+`/review` writes. Use `off` to silence one, not removal from the map.
+Roll out one repository at a time:
+
+1. `announce`: check signed opens and reopens in the channel. Only the repo, kind and
+   number are shown, not contributor text or links.
+2. `suggest`: adds title-keyword type and priority hints, matching normalized titles
+   among tracked open items and description or reproduction reminders. Once a day
+   after 09:00 UTC, the bot lists up to ten open items, high priority first.
+   It tracks webhook changes, not a backfill; missed close events can leave stale entries.
+3. `approve`: only after verifying read-only delivery, grant Issues and Pull requests
+   write permissions. New announcements offer separate buttons for the displayed
+   label, fixed reply and close. Each click checks the configured guild, channel,
+   user allow-list and repository stage. The bot checks the GitHub item is still open.
+
+Keep the SQLite file private and persistent (Compose: `/data/triage.sqlite`; native
+default: `triage.sqlite` in the working directory). Run one worker instance.
+It stores item identifiers, title hashes, hints and approval records, not raw bodies.
+The queue still holds raw deliveries. Inspect `SELECT * FROM approvals;` for the
+Discord user ID, action, Unix time and result. Each action is claimed once per
+repository and number before contacting GitHub. For pending or uncertain outcomes,
+check GitHub manually: the bot won't retry a possibly successful write.
+
 #### Review from Discord
 
 `/review` sends the title, description, and diff of one pull request to the agent you choose, then publishes its findings as a GitHub review with comments on the changed lines. It only comments: it never approves or requests changes. The `pr` option suggests open pull requests and also accepts a URL or `owner/repo#number`.

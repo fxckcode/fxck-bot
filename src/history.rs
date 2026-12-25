@@ -91,7 +91,8 @@ impl About {
             #[serde(default)]
             action: String,
             repository: Repository,
-            pull_request: PullRequest,
+            #[serde(rename = "pull_request", alias = "issue")]
+            item: Item,
             sender: Option<Sender>,
         }
         #[derive(Deserialize)]
@@ -99,7 +100,7 @@ impl About {
             full_name: String,
         }
         #[derive(Deserialize)]
-        struct PullRequest {
+        struct Item {
             number: u64,
             #[serde(default)]
             title: String,
@@ -118,8 +119,12 @@ impl About {
         Self {
             action: p.action.chars().take(40).collect(),
             repo: p.repository.full_name.chars().take(200).collect(),
-            number: p.pull_request.number,
-            title: p.pull_request.title.chars().take(300).collect(),
+            number: p.item.number,
+            title: if job.event == "triage:issues" {
+                String::new()
+            } else {
+                p.item.title.chars().take(300).collect()
+            },
             sender: p
                 .sender
                 .map_or_else(|| "ghost".into(), |s| s.login.chars().take(100).collect()),
@@ -785,6 +790,28 @@ mod tests {
                 "Integer(2)"
             );
         }
+    }
+
+    #[test]
+    fn triage_issue_history_keeps_references_without_text() {
+        let history = History::open(None).unwrap();
+        for (id, number, action) in [("a", 7, "opened"), ("b", 7, "closed"), ("c", 8, "opened")] {
+            let payload = serde_json::json!({"action":action,"repository":{"full_name":"o/r"},
+                "issue":{"number":number,"title":"SECRET","body":"SECRET"}});
+            history.record(Event::Received(Job {
+                delivery_id: id.into(),
+                event: "triage:issues".into(),
+                payload: payload.to_string().into_bytes(),
+            }));
+        }
+        assert_eq!(
+            column(
+                &history,
+                "SELECT group_concat(repo||'#'||pr||':'||action,',' ORDER BY id) FROM deliveries"
+            ),
+            r#"Text("o/r#7:opened,o/r#7:closed,o/r#8:opened")"#
+        );
+        assert_eq!(history.title("o/r", 7), "");
     }
 
     #[test]

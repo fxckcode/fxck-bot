@@ -24,6 +24,8 @@ use crate::lang::{Lang, SPANISH_LOCALES};
 use crate::open_prs;
 use crate::ports::{OpenPrSource, PortError, RepoPrs};
 use crate::review::{PrRef, Reviews, failed_card, progress_card};
+use crate::triage::{Announcer, Notice, Triage};
+use serenity::all::{ChannelId, CreateMessage, Http};
 
 const PRS: &str = "prs";
 const REVIEW: &str = "review";
@@ -44,9 +46,31 @@ pub struct Access {
 }
 
 impl Access {
+    fn approver(
+        &self,
+        guild: Option<u64>,
+        user: u64,
+        channel: u64,
+        configured: u64,
+    ) -> Option<Approver> {
+        (channel == configured && self.allows(guild, user)).then_some(Approver(user))
+    }
     fn allows(&self, guild: Option<u64>, user: u64) -> bool {
         guild == Some(self.guild) && self.users.contains(&user)
     }
+}
+
+pub(crate) struct Approver(u64);
+
+impl Approver {
+    pub(crate) fn id(&self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_approver(id: u64) -> Approver {
+    Approver(id)
 }
 
 pub struct Config {
@@ -55,6 +79,13 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn announcements(&self, channel: u64) -> Arc<dyn Announcer> {
+        Arc::new(Announcements {
+            http: Http::new(&self.token),
+            channel: ChannelId::new(channel),
+            guild: self.guild(),
+        })
+    }
     pub fn guild(&self) -> u64 {
         self.access.guild
     }
@@ -103,8 +134,46 @@ fn log_text(err: serenity::Error) -> String {
     }
 }
 
-/// What the commands can do.
+struct Announcements {
+    http: Http,
+    channel: ChannelId,
+    guild: u64,
+}
+
+#[async_trait::async_trait]
+impl Announcer for Announcements {
+    async fn send(&self, notice: Notice) -> Result<()> {
+        let guild = self
+            .http
+            .get_channel(self.channel)
+            .await?
+            .guild()
+            .map(|c| c.guild_id.get());
+        anyhow::ensure!(guild == Some(self.guild), "wrong triage guild");
+        self.channel
+            .send_message(&self.http, announcement(notice))
+            .await?;
+        Ok(())
+    }
+}
+
+fn announcement(notice: Notice) -> CreateMessage {
+    let mut message = CreateMessage::new()
+        .content(notice.text)
+        .allowed_mentions(CreateAllowedMentions::new());
+    for (id, caption) in notice.buttons {
+        let style = if id.ends_with(":close") {
+            ButtonStyle::Danger
+        } else {
+            ButtonStyle::Secondary
+        };
+        message = message.button(CreateButton::new(id).label(caption).style(style));
+    }
+    message
+}
+
 pub struct Features {
+    pub triage: Option<(u64, Arc<Triage>)>,
     pub prs: Arc<dyn OpenPrSource>,
     /// `None` when no review agents are configured.
     pub reviews: Option<Arc<dyn Reviews>>,
@@ -236,6 +305,29 @@ impl Handler {
 
     /// A button of one of the bot's own cards.
     async fn press(&self, ctx: &Context, press: &ComponentInteraction) -> serenity::Result<()> {
+        if press.data.custom_id.starts_with("triage:") {
+            press.defer_ephemeral(&ctx.http).await?;
+            let result = if let Some((channel, service)) = &self.features.triage
+                && let Some(actor) = self.access.approver(
+                    press.guild_id.map(|g| g.get()),
+                    press.user.id.get(),
+                    press.channel_id.get(),
+                    *channel,
+                ) {
+                service.approve(&press.data.custom_id, actor).await
+            } else {
+                Ok(false)
+            };
+            let text = match result {
+                Ok(true) => "Applied on GitHub.",
+                Ok(false) => "Not allowed, expired or already approved.",
+                Err(_) => "Could not confirm the action. Check GitHub and the approval log.",
+            };
+            return press
+                .edit_response(&ctx.http, EditInteractionResponse::new().content(text))
+                .await
+                .map(drop);
+        }
         press.defer(&ctx.http).await?;
         let guild = press.guild_id.map(|g| g.get());
         if !self.access.allows(guild, press.user.id.get()) {
@@ -379,6 +471,22 @@ impl Handler {
             );
             return reply(ctx, command, help).await;
         };
+        if self
+            .features
+            .triage
+            .as_ref()
+            .is_some_and(|(_, t)| t.manages(&pr.repo))
+        {
+            return reply(
+                ctx,
+                command,
+                lang.pick(
+                    "Reviews are disabled for this repository.",
+                    "Las revisiones están desactivadas para este repositorio.",
+                ),
+            )
+            .await;
+        }
         command.defer_ephemeral(&ctx.http).await?;
         let started = unix_now();
         let by = mask(&command.user.id.to_string());
@@ -502,6 +610,30 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triage_checks_current_access_and_suppresses_mentions() {
+        let mut access = Access {
+            guild: 1,
+            users: [2].into(),
+        };
+        assert!(access.approver(None, 2, 3, 3).is_none());
+        assert!(access.approver(Some(4), 2, 3, 3).is_none());
+        assert!(access.approver(Some(1), 2, 4, 3).is_none());
+        assert_eq!(access.approver(Some(1), 2, 3, 3).unwrap().id(), 2);
+        access.users.clear();
+        assert!(access.approver(Some(1), 2, 3, 3).is_none());
+        let message = announcement(Notice {
+            text: "@everyone <@2>".into(),
+            buttons: vec![("triage:id:close".into(), "Close".into())],
+        });
+        let data = serde_json::to_value(message).unwrap();
+        assert_eq!(data["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(
+            data["components"][0]["components"][0]["custom_id"],
+            "triage:id:close"
+        );
+    }
 
     fn config(entries: &[(&str, &str)]) -> Result<Option<Config>> {
         Config::from_env(|key| {

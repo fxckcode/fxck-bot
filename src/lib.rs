@@ -24,5 +24,6 @@ pub mod setup;
 pub mod signature;
 #[cfg(test)]
 mod testutil;
+pub mod triage;
 pub mod webhook;
 pub mod worker;

@@ -45,7 +45,7 @@ pub fn range(name: Option<&str>) -> i64 {
 fn webhook_row(db: &Connection, history: &History, id: &str) -> Result<Option<Value>> {
     db.prepare_cached(
         "SELECT d.repo, d.pr, d.action, d.sender, d.received_at, d.started_at, d.finished_at,
-                d.status, d.reason, d.created, d.labels, a.n, a.error, a.next_retry_at
+                d.status, d.reason, d.created, d.labels, a.n, a.error, a.next_retry_at, d.event
          FROM deliveries d LEFT JOIN attempts a ON a.delivery = d.id AND a.round = d.round
          WHERE d.id = ?1 ORDER BY a.n DESC LIMIT 1",
     )?
@@ -71,6 +71,7 @@ fn webhook_row(db: &Connection, history: &History, id: &str) -> Result<Option<Va
             "max": MAX_ATTEMPTS,
             "error": failure(r.get(12)?),
             "next_retry_at": r.get::<_, Option<i64>>(13)?,
+            "event": r.get::<_, String>(14)?,
         }))
     })
     .optional()
@@ -291,11 +292,9 @@ pub fn delivery(db: &Connection, history: &History, id: &str) -> Result<Option<V
     let Some(mut row) = webhook_row(db, history, id)? else {
         return Ok(None);
     };
-    let (event, round): (String, u32) = db.query_row(
-        "SELECT event, round FROM deliveries WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let round: u32 = db.query_row("SELECT round FROM deliveries WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })?;
     let mut steps: HashMap<(u32, u32), Vec<Value>> = HashMap::new();
     let read = |r: &Row<'_>| {
         let step = json!({
@@ -352,7 +351,6 @@ pub fn delivery(db: &Connection, history: &History, id: &str) -> Result<Option<V
         |r| r.get(0),
     )?;
     row["received_at"] = row["at"].clone();
-    row["event"] = event.into();
     row["round"] = round.into();
     row["attempts"] = attempts.into();
     row["retries"] = retries.into();

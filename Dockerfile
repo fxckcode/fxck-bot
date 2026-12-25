@@ -14,6 +14,7 @@ RUN apt-get update \
     && install -d -o 10001 -g 10001 -m 700 /data
 COPY --from=builder /build/target/release/fxck-bot /usr/local/bin/fxck-bot
 ENV DASHBOARD_DB_PATH=/data/fxck-bot.sqlite
+ENV TRIAGE_DB_PATH=/data/triage.sqlite
 VOLUME /data
 USER 10001:10001
 EXPOSE 3000 3001

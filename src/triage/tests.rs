@@ -141,6 +141,32 @@ async fn claims_survive_concurrent_clicks_restart_and_disabling() {
 }
 
 struct Automatic;
+
+#[tokio::test]
+async fn reopened_items_get_fresh_buttons_and_join_the_digest() {
+    let sink = Arc::new(Sink::default());
+    let t = service(
+        r#"{"a/b":"approve"}"#,
+        Connection::open_in_memory().unwrap(),
+        &sink,
+        "http://localhost",
+    );
+    t.handle(&job(false, 1, "opened")).await.unwrap();
+    t.handle(&job(false, 1, "closed")).await.unwrap();
+    for n in [1, 2] {
+        let mut reopened = job(false, n, "reopened");
+        let mut payload: serde_json::Value = serde_json::from_slice(&reopened.payload).unwrap();
+        payload["issue"]["updated_at"] = json!("2026-01-02T00:00:00Z");
+        reopened.payload = payload.to_string().into_bytes();
+        t.handle(&reopened).await.unwrap();
+        t.handle(&reopened).await.unwrap();
+    }
+    t.summarize("a/b").await.unwrap();
+    let notices = sink.0.lock().unwrap();
+    assert_eq!(notices.len(), 4);
+    assert_ne!(notices[0].buttons[0], notices[1].buttons[0]);
+    assert!(notices[3].text.contains("2 open"));
+}
 #[async_trait]
 impl JobHandler for Automatic {
     async fn handle(&self, _: &Job) -> Result<Outcome, WorkerError> {

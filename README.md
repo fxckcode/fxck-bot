@@ -161,7 +161,7 @@ keep automatic PR comments and labels.** Listed repositories skip automatic and
 `/review` writes. Use `off` to silence one, not removal from the map.
 Roll out one repository at a time:
 
-1. `announce`: check signed opening events in the channel. Only the repo, kind and
+1. `announce`: check signed opens and reopens in the channel. Only the repo, kind and
    number are shown, not contributor text or links.
 2. `suggest`: adds title-keyword type and priority hints, matching normalized titles
    among tracked open items and description or reproduction reminders. Once a day

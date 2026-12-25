@@ -188,13 +188,13 @@ impl Triage {
                 "INSERT INTO items(repo,number,kind,github_id,installation,updated,open,fingerprint,label,priority,nonce)
                 VALUES(?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))
                 ON CONFLICT(repo,number) DO UPDATE SET open=excluded.open, updated=excluded.updated,
-                nonce=excluded.nonce, installation=excluded.installation, label=excluded.label,
+                nonce=excluded.nonce, announced=0, installation=excluded.installation, label=excluded.label,
                 fingerprint=excluded.fingerprint, priority=excluded.priority
                 WHERE excluded.updated>items.updated OR (excluded.updated=items.updated AND NOT excluded.open)",
                 params![repo, number, kind, item.id, d.installation.id, item.updated_at,
                         open, fingerprint, label, high],
             )?;
-            if !open || d.action != "opened" {
+            if !open {
                 return Ok("tracked state");
             };
             let nonce = db.query_row(

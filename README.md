@@ -260,12 +260,13 @@ After correcting the signature problem or restoring Redis connectivity, open the
 The ACP tests use a local fake agent and require `python3` on `PATH`. No model credentials are needed.
 
 ```sh
-docker compose up -d redis
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-REDIS_URL=redis://127.0.0.1:6390 cargo test redis_adapters -- --ignored
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+docker compose up -d --wait redis
+REDIS_URL=redis://127.0.0.1:6390 cargo test --locked redis_adapters -- --ignored
 docker compose down
+docker build .
 ```
 
 The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them only against a disposable local Redis instance.

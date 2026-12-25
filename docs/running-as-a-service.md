@@ -192,11 +192,25 @@ docker compose -p "$project" up --no-build -d --wait
 curl -fsS http://127.0.0.1:3000/ready
 ```
 
-Check the dashboard history and run `docker compose -p "$project" exec redis redis-cli EXISTS fxckbot:delivery:<id>` (replace `<id>` with the recent delivery ID). Expect `1` before expiry. Redeliver it and check for `duplicate delivery ignored`, not just HTTP 202. Send a fresh sandbox event to check processing before resuming traffic. Keep using the restored project name for subsequent Compose commands.
+Continue with [Verify the restore](#verify-the-restore).
 
 ### Host service (setup B)
 
 Stop the service with `sudo systemctl stop fxck-bot` before stopping Redis. Archive only `redis_data` in the volume loop above. Separately back up the Compose files including the override and `.env`, `/etc/fxck-bot` (environment and PEM), the service unit, wrapper, sudoers rule and dashboard SQLite directory (including sidecars). Restore owners and modes on a clean host with the same users. Restore the Redis archive into a new volume as above, using `create --no-build redis` and `up -d --wait redis` **only**. Sign the agent in again, reload systemd, start the service and repeat the readiness and delivery checks.
+
+### Verify the restore
+
+Check the dashboard history. In the restored Compose directory, set `project` to the restored project name and `delivery_id` to the recent delivery ID. Run only the command for your setup:
+
+```sh
+# A: stock Compose
+docker compose -p "$project" exec -T redis redis-cli EXISTS "fxckbot:delivery:$delivery_id"
+
+# B: authenticated Redis (the password stays inside the container)
+docker compose -p "$project" exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli EXISTS "fxckbot:delivery:$1"' sh "$delivery_id"
+```
+
+Expect `1` before expiry. Redeliver it and check for `duplicate delivery ignored`, not just HTTP 202. Send a fresh sandbox event to check processing before resuming traffic. Keep using the restored project name for subsequent Compose commands.
 
 ## Credentials
 

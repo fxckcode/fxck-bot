@@ -31,3 +31,17 @@ docker build .
 ```
 
 Describe relevant checks and any limitations in the pull request.
+
+## Fake ACP agent on Windows
+
+Use standard CPython 3.12 on `PATH` as `python`. The [native Windows job](https://github.com/fxckcode/fxck-bot/actions/runs/51458055800/job/159016029535) passed all four fake-agent tests with 3.12.10. Microsoft Store Python is still unverified ([#22](https://github.com/fxckcode/fxck-bot/issues/22)). Python is for the test fixture, not a requirement of the bot.
+
+Run in PowerShell from the repository root, outside WSL:
+
+```powershell
+where.exe python
+python --version
+cargo test --locked --lib acp_
+```
+
+To compare installations, repeat on the same commit with each interpreter first on `PATH`. For the Store run, confirm the installed package with `Get-AppxPackage PythonSoftwareFoundation.Python.*`; a WindowsApps alias alone is not proof. Check the **Fake ACP agent** lines for the interpreter actually launched, its temporary working directory and the path sent in `session/new`. The two paths should match. Report the versions, sanitized paths and test results in #22, not the environment.

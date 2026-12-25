@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Do not report security vulnerabilities in public issues. Open the repository's **Security** tab and select **Report a vulnerability** to start a private discussion with the maintainer. Include the affected version or commit, impact, and steps to reproduce when safe to do so.
+Do not report security vulnerabilities in public issues. Sign in to GitHub and [report a vulnerability privately](https://github.com/fxckcode/fxck-bot/security/advisories/new), or select **Security → Report a vulnerability** in this repository. Include the affected version or commit, impact, and steps to reproduce when safe to do so.
 
 You should receive an acknowledgement within three business days and an initial assessment within seven business days. Timelines for a fix and disclosure depend on severity and complexity.
 

@@ -152,9 +152,9 @@
 
   // ---- small components
   const Rel = ({ at }) => { useNow(); return at ? html`<time datetime=${new Date(at).toISOString()} title=${full(at)}>${ago(at)}</time>` : html`<span>Never</span>`; };
-  function prUrl(repo, n) {
+  function prUrl(repo, n, event) {
     if (typeof repo !== 'string' || !/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/.test(repo) || !Number.isSafeInteger(n) || n < 1) return null;
-    return `https://github.com/${repo}/pull/${n}`;
+    return `https://github.com/${repo}/${event === 'triage:issues' ? 'issues' : 'pull'}/${n}`;
   }
   function Ext({ to, children, cls = '', label }) {
     if (!to) return null;

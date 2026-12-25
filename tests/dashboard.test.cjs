@@ -79,6 +79,19 @@ test('Activity only links deliveries with a usable GitHub pull request', async (
   assert.ok([...render(activity)].some((node) => node.type === 'a' && node.props.href === '#/activity/delivery/1'));
 });
 
+test('Triage issues link to issues in activity and delivery details', async () => {
+  const issue = delivery({ ...valid, event: 'triage:issues', status: 'skipped', reason: 'announced on Discord' });
+  const { pages } = await dashboard({
+    '/api/activity?': { any: true, items: [issue] },
+    '/api/deliveries/delivery-id': issue,
+  });
+  const expected = ['https://github.com/owner/example.repo/issues/42'];
+  assert.deepEqual(githubLinks(pages.Activity({ params: new URLSearchParams() })), expected);
+  const detail = pages.Delivery({ id: 'delivery-id' });
+  assert.deepEqual(githubLinks(detail), expected);
+  assert.ok([...render(detail)].includes('See the issue'));
+});
+
 test('Delivery Detail only links a usable GitHub pull request', async () => {
   for (const fields of [valid, ...invalid]) {
     const { pages } = await dashboard({ '/api/deliveries/delivery-id': delivery(fields) });

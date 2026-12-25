@@ -25,11 +25,11 @@ pub enum AuthError {
 /// Where fresh installation tokens come from (GitHub in production, a fake in tests).
 #[async_trait]
 pub trait TokenSource: Send + Sync {
-    async fn fetch(&self, installation_id: i64) -> Result<String, AuthError>;
+    async fn fetch(&self, installation_id: i64) -> Result<AccessTokenResponse, AuthError>;
 }
 
 struct Cached {
-    token: String,
+    token: AccessTokenResponse,
     refresh_at: Instant,
 }
 
@@ -49,6 +49,10 @@ impl<S: TokenSource> TokenCache<S> {
     }
 
     pub async fn get(&self, installation_id: i64) -> Result<String, AuthError> {
+        Ok(self.access(installation_id).await?.token)
+    }
+
+    async fn access(&self, installation_id: i64) -> Result<AccessTokenResponse, AuthError> {
         // One async mutex per installation: callers of the same installation
         // queue on it, so after the first refresh the rest find a fresh token.
         // The std mutex only guards the map and is never held across an await.
@@ -134,14 +138,30 @@ impl GithubAppSource {
     }
 }
 
-#[derive(Deserialize)]
-struct AccessTokenResponse {
+#[derive(Clone, Deserialize)]
+pub struct AccessTokenResponse {
     token: String,
+    permissions: Option<CiPermissions>,
+}
+
+#[derive(Clone, Deserialize)]
+struct CiPermissions {
+    checks: Option<String>,
+    statuses: Option<String>,
+}
+
+impl AccessTokenResponse {
+    fn can_read_ci(&self) -> bool {
+        let readable = |level: &Option<String>| matches!(level.as_deref(), Some("read" | "write"));
+        self.permissions
+            .as_ref()
+            .is_some_and(|p| readable(&p.checks) && readable(&p.statuses))
+    }
 }
 
 #[async_trait]
 impl TokenSource for GithubAppSource {
-    async fn fetch(&self, installation_id: i64) -> Result<String, AuthError> {
+    async fn fetch(&self, installation_id: i64) -> Result<AccessTokenResponse, AuthError> {
         let url = format!(
             "{}/app/installations/{installation_id}/access_tokens",
             self.api_base
@@ -160,11 +180,7 @@ impl TokenSource for GithubAppSource {
         if !status.is_success() {
             return Err(AuthError::Http(format!("access_tokens returned {status}")));
         }
-        let body: AccessTokenResponse = res
-            .json()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-        Ok(body.token)
+        res.json().await.map_err(|e| AuthError::Http(e.to_string()))
     }
 }
 
@@ -264,6 +280,18 @@ impl crate::ports::Installations for TokenCache<GithubAppSource> {
 
 #[async_trait]
 impl<S: TokenSource> crate::ports::InstallationTokens for TokenCache<S> {
+    async fn token_with_ci(
+        &self,
+        installation_id: i64,
+    ) -> Result<(String, bool), crate::ports::PortError> {
+        let access = self
+            .access(installation_id)
+            .await
+            .map_err(|e| crate::ports::PortError(e.to_string()))?;
+        let ci = access.can_read_ci();
+        Ok((access.token, ci))
+    }
+
     async fn token(&self, installation_id: i64) -> Result<String, crate::ports::PortError> {
         self.get(installation_id)
             .await
@@ -285,13 +313,16 @@ mod tests {
 
     #[async_trait]
     impl TokenSource for FakeSource {
-        async fn fetch(&self, installation_id: i64) -> Result<String, AuthError> {
+        async fn fetch(&self, installation_id: i64) -> Result<AccessTokenResponse, AuthError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             if self.fail_first && n == 0 {
                 return Err(AuthError::Http("boom".into()));
             }
-            Ok(format!("tok-{installation_id}-{n}"))
+            Ok(AccessTokenResponse {
+                token: format!("tok-{installation_id}-{n}"),
+                permissions: None,
+            })
         }
     }
 

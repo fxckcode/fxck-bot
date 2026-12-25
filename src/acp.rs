@@ -50,6 +50,8 @@ impl AcpAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(test)]
+        command.stderr(Stdio::inherit());
         for name in [
             "PATH",
             "HOME",

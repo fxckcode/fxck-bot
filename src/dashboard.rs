@@ -43,6 +43,14 @@ pub struct Config {
     pub checks_updates: bool,
 }
 
+pub fn database_path(value: Option<&str>) -> PathBuf {
+    value
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("fxck-bot.sqlite")
+        .into()
+}
+
 impl Config {
     /// `None` when the dashboard is off.
     pub fn from_env(
@@ -104,9 +112,7 @@ impl Config {
                 3600 * u64::from(number("DASHBOARD_SESSION_HOURS", 12, 720)?),
             ),
             history_days: number("DASHBOARD_HISTORY_DAYS", 30, 3650)?,
-            database: get("DASHBOARD_DB_PATH")?
-                .unwrap_or_else(|| "fxck-bot.sqlite".into())
-                .into(),
+            database: database_path(get("DASHBOARD_DB_PATH")?.as_deref()),
             checks_updates: flag("DASHBOARD_UPDATE_CHECK", false)?,
         }))
     }

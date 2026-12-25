@@ -126,9 +126,12 @@ Windows ACP is still [under verification (#22)](https://github.com/fxckcode/fxck
 
 For a sandbox, [verify the Windows binary](releases.md#binaries), configure Redis to start without an interactive login and set the bot environment for a dedicated service account. In Task Scheduler:
 
-1. Create a task **At startup**, running whether the user is logged on or not. Set the executable and working directory to absolute paths.
-2. Enable **Restart on failure** (one minute, 999 attempts), disable the execution time limit and select **Do not start a new instance**.
-3. Reboot and check `/ready` before signing into the service account. Test a process failure and check task history. Do not assume Docker Desktop or an interactive CLI login is available at boot. Do not run an agent with the bot's privileges; use an isolated launcher or stay on the API backend.
+1. Create **one** task that runs whether the user is logged on or not. Use **Start a program** with absolute paths to `fxck-bot.exe` and its working directory. Launch the binary directly, not through a command that returns while the bot runs.
+2. Under **Settings**, select **Do not start a new instance** and disable the execution time limit. Remove idle and power conditions that would prevent unattended operation. Leave **Restart on failure** off: a forced exit can leave result `0xFFFFFFFF` without triggering a retry.
+3. Add two enabled triggers to **that same task**: **At startup**, and **On a schedule → One time** starting one minute from now, with **Repeat task every** set to `1 minute` (type it in) **for a duration of** `Indefinitely`. Do not set an expiration. Save before the first scheduled run. The [repeating trigger](https://learn.microsoft.com/en-us/windows/win32/taskschd/repetitionpattern) launches a replacement after exit regardless of exit code; [IgnoreNew](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-multipleinstancespolicy-settingstype-element) skips ticks while the task is running.
+4. In a sandbox, wait for the scheduled launch, check `/ready` and record the PID. Confirm it stays the only PID across another tick. Run `Stop-Process -Id <bot-pid> -Force` and wait for the next tick plus startup time. Without manually starting the task, verify a new single PID, HTTP 200 from `/ready` and a new launch in task history. Also test a reboot without an interactive login.
+
+This detects exits, not hangs or dependency outages. Disable the task **before** stopping it for maintenance, then enable it after recovery. Never run a second copy outside the task. Do not assume Docker Desktop or an interactive CLI login is available at boot. Do not run an agent with the bot's privileges; use an isolated launcher or stay on the API backend.
 
 ## A webhook URL that does not change
 

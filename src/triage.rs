@@ -151,6 +151,14 @@ impl Triage {
             return Ok("wrong event");
         };
         if stage == Stage::Off {
+            // Retire existing proposals without collecting new items while muted.
+            if d.action == "closed" {
+                self.db.lock().unwrap().execute(
+                    "UPDATE items SET open=0, updated=?1
+                     WHERE repo=?2 AND number=?3 AND github_id=?4 AND updated<=?1",
+                    params![item.updated_at, repo, item.number, item.id],
+                )?;
+            }
             return Ok("repository disabled");
         }
         let number = item.number;

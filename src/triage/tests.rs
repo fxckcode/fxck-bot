@@ -143,6 +143,33 @@ async fn claims_survive_concurrent_clicks_restart_and_disabling() {
 struct Automatic;
 
 #[tokio::test]
+async fn triage_close_while_off_is_silent_and_prevents_stale_duplicates() {
+    let (url, log) = mock(|_| (axum::http::StatusCode::BAD_REQUEST, String::new())).await;
+    let sink = Arc::new(Sink::default());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let open = |cfg| service(cfg, Connection::open(file.path()).unwrap(), &sink, &url);
+    let cfg = r#"{"a/b":"suggest"}"#;
+    open(cfg).handle(&job(false, 7, "opened")).await.unwrap();
+    let off = open(r#"{"a/b":"off"}"#);
+    off.handle(&job(false, 7, "closed")).await.unwrap();
+    off.summarize("a/b").await.unwrap();
+    drop(off);
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
+    let t = open(cfg);
+    t.handle(&job(false, 8, "opened")).await.unwrap();
+    t.summarize("a/b").await.unwrap();
+    let notices = sink.0.lock().unwrap();
+    assert_eq!(notices.len(), 3);
+    assert!(
+        !notices[1].text.contains("duplicate"),
+        "{}",
+        notices[1].text
+    );
+    assert!(notices[2].text.contains("1 open") && !notices[2].text.contains("#7"));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn reopened_items_get_fresh_buttons_and_join_the_digest() {
     let sink = Arc::new(Sink::default());
     let t = service(

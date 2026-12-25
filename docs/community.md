@@ -64,8 +64,10 @@ calls the [same job](../.github/workflows/community.yml) directly because
 Jobs serialize by release ID, check the bot's own messages across history and
 use Discord's nonce check for short overlapping retries. Keep the same bot,
 channel and announcement history: deleting messages or switching destinations
-removes that replay protection. On HTTP failure, check permissions or wait for
-rate limits to clear and rerun the failed job, not the release build.
+removes that replay protection. If the release ID lookup or Discord request
+fails after publication, check permissions or wait for rate limits to clear.
+Choose **Re-run failed jobs** in Actions, not **Re-run all jobs**: the lookup
+and announcement run separately from asset uploads and publication.
 
 Offline replay test (no credentials or network):
 

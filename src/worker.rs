@@ -78,6 +78,9 @@ struct PullRequest {
 
 impl Worker {
     pub async fn handle(&self, job: &Job) -> Result<Outcome, WorkerError> {
+        if job.event != "pull_request" {
+            return Ok(Outcome::Skipped("not an automatic review"));
+        }
         let ev: PullRequestEvent = serde_json::from_slice(&job.payload)
             .map_err(|e| WorkerError::Payload(e.to_string()))?;
 

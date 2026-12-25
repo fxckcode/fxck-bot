@@ -23,6 +23,7 @@ const READY_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct AppState {
+    pub triage: Arc<std::collections::HashSet<String>>,
     pub secret: Arc<[u8]>,
     pub store: Arc<dyn DeliveryStore>,
     pub history: Arc<dyn Recorder>,
@@ -53,9 +54,6 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, &'static str) {
     }
 }
 
-/// Events the worker understands. Everything else is acknowledged and dropped.
-const HANDLED_EVENTS: &[&str] = &["pull_request"];
-
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
@@ -77,13 +75,19 @@ async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
     };
 
     // 2. Ack events we do not process (ping, push, ...) without queueing.
-    if !HANDLED_EVENTS.contains(&event) {
-        return StatusCode::ACCEPTED;
-    }
+    // Redis jobs can outlive a mode change. Never replay a proposal as an automatic review.
+    let managed = !state.triage.is_empty()
+        && matches!(event, "issues" | "pull_request")
+        && crate::triage::repository(&body).is_some_and(|repo| state.triage.contains(&repo));
+    let event = match (managed, event) {
+        (true, "issues" | "pull_request") => format!("triage:{event}"),
+        (false, "pull_request") => event.to_owned(),
+        _ => return StatusCode::ACCEPTED,
+    };
 
     let job = Job {
         delivery_id: delivery_id.to_owned(),
-        event: event.to_owned(),
+        event,
         payload: body.to_vec(),
     };
     match state.store.enqueue_once(job.clone()).await {
@@ -181,6 +185,7 @@ mod tests {
 
     fn down(hangs: bool) -> Router {
         router(AppState {
+            triage: Default::default(),
             secret: Arc::from(SECRET),
             store: Arc::new(Down { hangs }),
             history: Arc::new(NoHistory),
@@ -207,8 +212,16 @@ mod tests {
     }
 
     fn app() -> (Router, Arc<InMemoryQueue>) {
+        configured(false)
+    }
+    fn configured(triage: bool) -> (Router, Arc<InMemoryQueue>) {
         let queue = Arc::new(InMemoryQueue::new(3));
         let state = AppState {
+            triage: if triage {
+                Arc::new(["a/b".to_string()].into())
+            } else {
+                Default::default()
+            },
             secret: Arc::from(SECRET),
             store: queue.clone(),
             history: Arc::new(NoHistory),
@@ -230,6 +243,37 @@ mod tests {
             b = b.header("x-hub-signature-256", s);
         }
         b.body(Body::from(body.to_vec())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_issues_reach_triage() {
+        let (app, rx) = configured(true);
+        let body = br#"{"action":"opened","repository":{"full_name":"A/B"}}"#;
+        let res = app
+            .oneshot(request("issues", "i", body, Some(sign(body))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            rx.try_reserve().expect("issue enqueued").job.event,
+            "triage:issues"
+        );
+    }
+
+    #[tokio::test]
+    async fn triage_only_routes_configured_repositories() {
+        let (app, rx) = configured(true);
+        for (repo, expected) in [("a/b", "triage:pull_request"), ("a/c", "pull_request")] {
+            let payload = serde_json::json!({"repository":{"full_name":repo}}).to_string();
+            let body = payload.as_bytes();
+            let response = app
+                .clone()
+                .oneshot(request("pull_request", repo, body, Some(sign(body))))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert_eq!(rx.try_reserve().unwrap().job.event, expected);
+        }
     }
 
     #[tokio::test]
@@ -302,6 +346,7 @@ mod tests {
         }
 
         let app = router(AppState {
+            triage: Default::default(),
             secret: Arc::from(SECRET),
             store: Arc::new(Unavailable),
             history: Arc::new(NoHistory),
@@ -318,7 +363,7 @@ mod tests {
     async fn ping_and_unhandled_events_are_acknowledged_without_enqueueing() {
         let (app, rx) = app();
         let body = b"{}";
-        for (i, ev) in ["ping", "push"].iter().enumerate() {
+        for (i, ev) in ["ping", "push", "issues"].iter().enumerate() {
             let res = app
                 .clone()
                 .oneshot(request(ev, &format!("d{i}"), body, Some(sign(body))))

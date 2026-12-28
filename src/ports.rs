@@ -194,6 +194,11 @@ impl Recorder for NoHistory {
 #[async_trait]
 pub trait InstallationTokens: Send + Sync {
     async fn token(&self, installation_id: i64) -> Result<String, PortError>;
+
+    /// Whether this exact token can read both checks and commit statuses.
+    async fn token_with_ci(&self, installation_id: i64) -> Result<(String, bool), PortError> {
+        Ok((self.token(installation_id).await?, false))
+    }
 }
 
 /// The GitHub operations the PR worker needs.

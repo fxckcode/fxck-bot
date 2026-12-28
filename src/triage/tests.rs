@@ -269,7 +269,7 @@ async fn pr_label_and_close_use_distinct_actions_and_ignore_stale_buttons() {
 }
 
 #[tokio::test]
-async fn docker_crash_is_classified_as_bug_not_docs() {
+async fn documentation_suggestions_match_words_not_docker() {
     let sink = Arc::new(Sink::default());
     let t = service(
         r#"{"a/b":"suggest"}"#,
@@ -277,21 +277,23 @@ async fn docker_crash_is_classified_as_bug_not_docs() {
         &sink,
         "http://localhost",
     );
-    let payload = json!({"action":"opened","installation":{"id":5},"repository":{"full_name":"a/b"},
-        "issue":{"id":201,"number":1,"title":"Crash when running in Docker","body":"steps: run","updated_at":"2026-01-01T00:00:00Z"}});
-    t.handle(&Job {
-        delivery_id: "d1".into(),
-        event: "triage:issues".into(),
-        payload: payload.to_string().into_bytes(),
-    })
-    .await
-    .unwrap();
-    let notices = sink.0.lock().unwrap();
-    assert!(
-        notices[0].text.contains("Suggested: bug, high priority"),
-        "{}",
-        notices[0].text
-    );
+    for (n, title, expected) in [
+        (
+            1,
+            "Crash when running in Docker",
+            "Suggested: bug, high priority",
+        ),
+        (2, "Document setup", "Suggested: docs,"),
+        (3, "Update docstrings", "Suggested: docs,"),
+    ] {
+        let mut delivery = job(false, n, "opened");
+        let mut payload: serde_json::Value = serde_json::from_slice(&delivery.payload).unwrap();
+        payload["issue"]["title"] = json!(title);
+        delivery.payload = serde_json::to_vec(&payload).unwrap();
+        t.handle(&delivery).await.unwrap();
+        let notice = sink.0.lock().unwrap().pop().unwrap();
+        assert!(notice.text.contains(expected), "{}", notice.text);
+    }
 }
 
 #[tokio::test]

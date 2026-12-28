@@ -175,10 +175,12 @@ impl Triage {
             .to_lowercase();
         let fingerprint = hex::encode(Sha256::digest(title.as_bytes()));
         let body = item.body.as_deref().unwrap_or_default().trim();
-        let label = if title
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| matches!(w, "doc" | "docs" | "documentation"))
-        {
+        let label = if title.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "doc" | "docs" | "document" | "documentation" | "docstring" | "docstrings"
+            )
+        }) {
             "docs"
         } else if ["bug", "error", "crash", "broken"]
             .iter()

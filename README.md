@@ -95,6 +95,7 @@ Copy [`.env.example`](.env.example) to `.env` and set the required values. Keep 
 | `DISCORD_TOKEN` | No | Discord bot token. Unset, Discord is off |
 | `DISCORD_GUILD_ID` | With Discord | ID of the only server where commands work |
 | `DISCORD_ALLOWED_USER_IDS` | With Discord | Comma-separated IDs of the users who may use commands |
+| `DISCORD_RELEASE_CHANNEL_ID` | No | Channel where the bot says once that a newer release exists. It never installs it |
 | `REVIEW_AGENTS` | No | JSON object with the agents offered by `/review` in Discord. See [Review from Discord](#review-from-discord) |
 | `RUST_LOG` | No | Log filter; defaults to `info` |
 | `DASHBOARD_PASSWORD` | With Compose | Password for the [dashboard](#open-the-dashboard), 12 characters or more. Optional only when it listens on localhost |
@@ -136,7 +137,7 @@ ACP attempts time out after three minutes. If a prompt is in flight, the bot sen
 Only `/review` uses a model. The bot connects out to Discord, so it needs no public URL.
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications), create an application. Under **Bot**, reset the token and save it as `DISCORD_TOKEN`. Keep it as private as a password. No privileged intents are needed.
-2. Under **Installation**, use a guild install with the `bot` and `applications.commands` scopes and no permissions, then open the install link to add the bot to your server.
+2. Under **Installation**, use a guild install with the `bot` and `applications.commands` scopes and no permissions, then open the install link to add the bot to your server. Only [release notices](docs/releases.md) need more: **View Channel**, **Send Messages** and **Embed Links** in their channel.
 3. In Discord, turn on **Settings → Advanced → Developer Mode**. Right-click your server and your user to copy their IDs into `DISCORD_GUILD_ID` and `DISCORD_ALLOWED_USER_IDS`.
 
 **Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.

@@ -9,6 +9,8 @@ Each version tag (`v0.1.0`, `v0.2.0`, …) publishes:
 
 The bot never updates itself. With `DASHBOARD_UPDATE_CHECK=true` the dashboard says when a newer release exists.
 
+To be told in Discord, set `DISCORD_RELEASE_CHANNEL_ID` to a channel of your server and let the bot **View Channel**, **Send Messages** and **Embed Links** there. It checks when it starts and twice a day, and posts each new version once, with a link to its release notes. It remembers the last one in the file `announced-release`, next to the dashboard database.
+
 ## Install from the image
 
 Choose an actual tag from [Releases](https://github.com/fxckcode/fxck-bot/releases). If there are none, the published install is not available yet. For Linux x86-64 with Docker Compose v2, download the two files from that tag, not the source tree:

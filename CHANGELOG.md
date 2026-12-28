@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Dashboard with health, queue, history, open pull requests, errors, retries and an audit log.
 - Tagged releases publish a Docker image on GHCR and binaries for Linux, macOS and Windows with checksums.
 - `/ready` readiness check, separate from the `/health` liveness check.
+- Optional Discord notice, once per version, when a newer release exists (`DISCORD_RELEASE_CHANNEL_ID`).
 
 ### Security
 

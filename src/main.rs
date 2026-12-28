@@ -21,6 +21,7 @@ use fxck_bot::{
     poll::Poller,
     ports::{Agent, DeliveryStore, JobQueue, NoHistory, QueueAdmin, Recorder, Summarizer},
     redis_adapters::{self, RedisQueue},
+    releases::Announcer,
     review::{ReviewService, Reviews, parse_agents},
     runner::{Runner, default_backoff},
     setup,
@@ -367,7 +368,10 @@ async fn main() -> Result<()> {
         })
     });
 
+    // Kept beside the history, which is the folder that survives an update.
+    let announced = announcement_path(env("DASHBOARD_DB_PATH").ok().as_deref());
     let discord_task = discord_config.map(|config| {
+        let announcer = Announcer::new(announced, env!("CARGO_PKG_VERSION"));
         let activity = Activity::new();
         let features = discord::Features {
             reviews: agents.map(|agents| {
@@ -386,7 +390,7 @@ async fn main() -> Result<()> {
         let shutdown = stopped(stop_rx.clone());
         tokio::spawn(async move {
             // Pull request webhooks keep working without Discord.
-            if let Err(err) = discord::run(config, features, shutdown).await {
+            if let Err(err) = discord::run(config, features, shutdown, announcer).await {
                 tracing::error!("Discord stopped, restart the bot to reconnect: {err:#}");
             }
         })
@@ -409,6 +413,10 @@ async fn main() -> Result<()> {
         task.await?;
     }
     Ok(())
+}
+
+fn announcement_path(database: Option<&str>) -> std::path::PathBuf {
+    dashboard::database_path(database).with_file_name("announced-release")
 }
 
 /// Opens the history file, or keeps it in memory when that is not possible.
@@ -456,6 +464,21 @@ mod tests {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| (*value).into())
                 .ok_or(std::env::VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn release_marker_stays_beside_the_dashboard_database() {
+        for (path, expected) in [
+            (Some(" /data/history.sqlite"), "/data/announced-release"),
+            (
+                Some("  data folder/history.sqlite  "),
+                "data folder/announced-release",
+            ),
+            (Some("   "), "announced-release"),
+            (None, "announced-release"),
+        ] {
+            assert_eq!(announcement_path(path), std::path::Path::new(expected));
         }
     }
 

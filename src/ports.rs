@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::card::Card;
+
 /// A webhook delivery accepted for asynchronous processing.
 /// `payload` holds the raw JSON exactly as GitHub sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,12 @@ pub trait DeliveryStore: Send + Sync {
     async fn ready(&self) -> Result<(), PortError> {
         Ok(())
     }
+}
+
+/// Where the bot writes without being asked.
+#[async_trait]
+pub trait Channel: Send + Sync {
+    async fn post(&self, card: Card) -> Result<(), PortError>;
 }
 
 /// A job handed to a consumer. It stays "in flight" until acked, retried or dead-lettered.

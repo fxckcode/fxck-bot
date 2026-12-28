@@ -209,6 +209,12 @@ pub trait InstallationTokens: Send + Sync {
     }
 }
 
+#[async_trait]
+pub trait TriageWriter: Send + Sync {
+    async fn apply(&self, token: &str, proposal: &crate::triage::Proposal)
+    -> Result<(), PortError>;
+}
+
 /// The GitHub operations the PR worker needs.
 #[async_trait]
 pub trait PrApi: Send + Sync {

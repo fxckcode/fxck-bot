@@ -49,6 +49,7 @@ pub struct Runner {
 #[derive(Deserialize)]
 struct PullRequestKey {
     repository: RepositoryKey,
+    #[serde(alias = "issue")]
     pull_request: PullRequestNumber,
 }
 
@@ -63,7 +64,10 @@ struct PullRequestNumber {
 }
 
 fn pull_request_key(job: &Job) -> Option<(String, u64)> {
-    if job.event != "pull_request" {
+    if !matches!(
+        job.event.as_str(),
+        "pull_request" | "triage:pull_request" | "triage:issues"
+    ) {
         return None;
     }
     let key: PullRequestKey = serde_json::from_slice(&job.payload).ok()?;

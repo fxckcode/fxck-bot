@@ -44,6 +44,7 @@ failures! {
     NOT_FOUND = "not_found", "That pull request does not exist.", "The pull request does not exist", "Check the repository and the number.";
     EMPTY_DIFF = "empty_diff", "The pull request has no text changes to review.", "No text changes", "There is nothing to do.";
     BAD_PAYLOAD = "bad_payload", "The bot could not understand the webhook.", "Webhooks that could not be understood", "Send it again from the app’s Recent deliveries on GitHub.";
+    TRIAGE_FAILED = "triage_failed", "Triage delivery failed.", "Triage delivery failed", "Check the Discord triage channel permissions and triage database, then retry.";
     INTERRUPTED = "interrupted", "The bot stopped before finishing.", "The bot stopped", "Start it again.";
     UNKNOWN = "unknown", "The job failed before this history existed.", "Failed before this history existed", "Retry it, or look at the bot’s logs.";
 }
@@ -81,6 +82,9 @@ impl Failure {
         }
         if has("the reply was not understood") {
             return MODEL_REPLY;
+        }
+        if has("triage delivery failed") {
+            return TRIAGE_FAILED;
         }
         match () {
             () if has("jwt") || has("401") => GITHUB_AUTH,
@@ -172,6 +176,7 @@ mod tests {
                 "github request failed: error sending request",
                 GITHUB_DOWN,
             ),
+            (Step::Fetch, "triage delivery failed", TRIAGE_FAILED),
         ] {
             assert_eq!(Failure::of(Some(step), message), expected, "{message}");
         }

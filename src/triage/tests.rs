@@ -267,3 +267,102 @@ async fn pr_label_and_close_use_distinct_actions_and_ignore_stale_buttons() {
     assert_eq!(calls[3].path_and_query, "/repos/a/b/pulls/1");
     assert_eq!(calls[3].body, json!({"state":"closed"}).to_string());
 }
+
+#[tokio::test]
+async fn docker_crash_is_classified_as_bug_not_docs() {
+    let sink = Arc::new(Sink::default());
+    let t = service(
+        r#"{"a/b":"suggest"}"#,
+        Connection::open_in_memory().unwrap(),
+        &sink,
+        "http://localhost",
+    );
+    let payload = json!({"action":"opened","installation":{"id":5},"repository":{"full_name":"a/b"},
+        "issue":{"id":201,"number":1,"title":"Crash when running in Docker","body":"steps: run","updated_at":"2026-01-01T00:00:00Z"}});
+    t.handle(&Job {
+        delivery_id: "d1".into(),
+        event: "triage:issues".into(),
+        payload: payload.to_string().into_bytes(),
+    })
+    .await
+    .unwrap();
+    let notices = sink.0.lock().unwrap();
+    assert!(
+        notices[0].text.contains("Suggested: bug, high priority"),
+        "{}",
+        notices[0].text
+    );
+}
+
+#[tokio::test]
+async fn deleted_and_transferred_issues_leave_digests_and_duplicates() {
+    let sink = Arc::new(Sink::default());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let open = |cfg| {
+        service(
+            cfg,
+            Connection::open(file.path()).unwrap(),
+            &sink,
+            "http://localhost",
+        )
+    };
+    let t = open(r#"{"a/b":"suggest"}"#);
+    for n in [1, 2] {
+        t.handle(&job(false, n, "opened")).await.unwrap();
+    }
+    t.handle(&job(false, 1, "deleted")).await.unwrap();
+    drop(t);
+    open(r#"{"a/b":"off"}"#)
+        .handle(&job(false, 2, "transferred"))
+        .await
+        .unwrap();
+    let t = open(r#"{"a/b":"suggest"}"#);
+    t.handle(&job(false, 3, "opened")).await.unwrap();
+    t.summarize("a/b").await.unwrap();
+    let notices = sink.0.lock().unwrap();
+    assert!(
+        !notices[2].text.contains("duplicate"),
+        "{}",
+        notices[2].text
+    );
+    assert!(
+        notices[3].text.contains("1 open")
+            && !notices[3].text.contains("#1")
+            && !notices[3].text.contains("#2")
+    );
+}
+
+#[tokio::test]
+async fn reopened_items_omit_buttons_for_already_claimed_actions() {
+    let (url, _log) = mock(|_| {
+        (
+            axum::http::StatusCode::OK,
+            json!({"id":101,"state":"open"}).to_string(),
+        )
+    })
+    .await;
+    let sink = Arc::new(Sink::default());
+    let t = service(
+        r#"{"a/b":"approve"}"#,
+        Connection::open_in_memory().unwrap(),
+        &sink,
+        &url,
+    );
+    t.handle(&job(false, 1, "opened")).await.unwrap();
+    let close_btn = sink.0.lock().unwrap()[0].buttons[2].0.clone();
+    assert!(t.approve(&close_btn, test_approver(7)).await.unwrap());
+    t.handle(&job(false, 1, "closed")).await.unwrap();
+    let mut reopened = job(false, 1, "reopened");
+    let mut payload: serde_json::Value = serde_json::from_slice(&reopened.payload).unwrap();
+    payload["issue"]["updated_at"] = json!("2026-01-02T00:00:00Z");
+    reopened.payload = payload.to_string().into_bytes();
+    t.handle(&reopened).await.unwrap();
+    let notices = sink.0.lock().unwrap();
+    let captions: Vec<_> = notices[1]
+        .buttons
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(captions.len(), 2);
+    assert!(captions.iter().all(|id| !id.ends_with(":close")));
+}

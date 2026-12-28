@@ -152,7 +152,7 @@ impl Triage {
         };
         if stage == Stage::Off {
             // Retire existing proposals without collecting new items while muted.
-            if d.action == "closed" {
+            if matches!(d.action.as_str(), "closed" | "deleted" | "transferred") {
                 self.db.lock().unwrap().execute(
                     "UPDATE items SET open=0, updated=?1
                      WHERE repo=?2 AND number=?3 AND github_id=?4 AND updated<=?1",
@@ -164,7 +164,7 @@ impl Triage {
         let number = item.number;
         let open = match d.action.as_str() {
             "opened" | "reopened" => true,
-            "closed" => false,
+            "closed" | "deleted" | "transferred" => false,
             _ => return Ok("not an open or close"),
         };
         let title = item
@@ -175,7 +175,10 @@ impl Triage {
             .to_lowercase();
         let fingerprint = hex::encode(Sha256::digest(title.as_bytes()));
         let body = item.body.as_deref().unwrap_or_default().trim();
-        let label = if title.contains("doc") {
+        let label = if title
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "doc" | "docs" | "documentation"))
+        {
             "docs"
         } else if ["bug", "error", "crash", "broken"]
             .iter()
@@ -231,13 +234,20 @@ impl Triage {
                 }
             }
             if stage == Stage::Approve {
+                let mut claimed_query =
+                    db.prepare("SELECT action FROM approvals WHERE repo=? AND number=?")?;
+                let claimed: std::collections::HashSet<String> = claimed_query
+                    .query_map(params![repo, number], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
                 text.push_str(&format!("\nProposed reply: {REPLY}"));
                 for (key, caption) in [
                     ("label", format!("Add {label}")),
                     ("reply", "Send reply".into()),
                     ("close", format!("Close {kind}")),
                 ] {
-                    buttons.push((format!("triage:{nonce}:{key}"), caption));
+                    if !claimed.contains(key) {
+                        buttons.push((format!("triage:{nonce}:{key}"), caption));
+                    }
                 }
             }
             nonce
@@ -390,7 +400,10 @@ impl JobHandler for Triage {
         self.receive(job)
             .await
             .map(Outcome::Skipped)
-            .map_err(|_| PortError("triage delivery failed".into()).into())
+            .map_err(|err| {
+                tracing::warn!(%err, "triage delivery failed");
+                PortError("triage delivery failed".into()).into()
+            })
     }
 }
 

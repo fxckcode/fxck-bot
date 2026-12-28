@@ -39,6 +39,14 @@ type Listing = Option<(Vec<RepoPrs>, usize)>;
 /// Discord lets a reply be edited for 15 minutes.
 const LIVE_FOR: Duration = Duration::from_secs(14 * 60);
 
+async fn next_status_change(
+    changes: &mut watch::Receiver<crate::activity::Snapshot>,
+    until: Instant,
+) -> bool {
+    // A change queued during the edit can be ready even after the deadline.
+    matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) && Instant::now() < until
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Access {
     guild: u64,
@@ -412,7 +420,7 @@ impl Handler {
                 "Se actualiza solo durante 14 minutos",
             ));
             edit(ctx, command, live).await?;
-            if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
+            if !next_status_change(&mut changes, until).await {
                 break;
             }
         }
@@ -633,6 +641,20 @@ mod tests {
             data["components"][0]["components"][0]["custom_id"],
             "triage:id:close"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_stops_at_fourteen_minutes_even_with_pending_activity() {
+        let activity = Activity::new();
+        let mut changes = activity.watch();
+        let until = Instant::now() + LIVE_FOR;
+        tokio::time::advance(Duration::from_secs(839)).await;
+        changes.mark_changed();
+        assert!(next_status_change(&mut changes, until).await);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        changes.mark_changed();
+        assert!(!next_status_change(&mut changes, until).await);
+        assert!(!next_status_change(&mut changes, until).await);
     }
 
     fn config(entries: &[(&str, &str)]) -> Result<Option<Config>> {

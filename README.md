@@ -16,7 +16,7 @@
 
 No Docker, Redis, public address or `.env` file needed.
 
-1. Download `fxck-bot` for your system from [Releases](https://github.com/fxckcode/fxck-bot/releases), or build it with `cargo install --locked --git https://github.com/fxckcode/fxck-bot`.
+1. Check [Releases](https://github.com/fxckcode/fxck-bot/releases) for a [verified download](docs/releases.md#binaries). Until the first release, build with `cargo install --locked --git https://github.com/fxckcode/fxck-bot`.
 2. Run it from a terminal. On macOS and Linux, run `chmod +x` on the file first. The downloads are not code-signed, so Windows and macOS may warn before the first run.
 3. Open the setup link it prints. Only that link works, and only on this computer.
 4. Choose the Anthropic API or a signed-in ACP agent, set a dashboard password, then create the GitHub App with one click and install it on your repositories.
@@ -28,8 +28,8 @@ Settings are saved in `%APPDATA%\fxck-bot` (Windows) or `~/.config/fxck-bot` (ma
 ## Run it on a server
 
 1. Register a GitHub App using the permissions in [Register a GitHub App](#register-a-github-app).
-2. Copy `.env.example` to `.env`, fill in the required values, and place the app key at `./github-app.pem`.
-3. Run `docker compose pull && docker compose up -d` to use the published image, or `docker compose up -d --build` to build this checkout. See [Releases and updates](docs/releases.md).
+2. For a published version, [download just the Compose and environment files](docs/releases.md#install-from-the-image). Until the first release, use a source checkout. Fill in `.env` and place the app key at `./github-app.pem` (readable by container UID 10001).
+3. Run `docker compose pull && docker compose up -d --no-build --pull never --wait` for the image, or `docker compose up -d --build` from source. Check `curl -fsS http://127.0.0.1:3000/ready`.
 4. Put an HTTPS reverse proxy in front of `127.0.0.1:3000` and configure the app webhook as `https://<host>/webhook`.
 5. Install the app on a sandbox repository and open a test pull request.
 
@@ -141,7 +141,7 @@ Only `/review` uses a model. The bot connects out to Discord, so it needs no pub
 
 **Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.
 
-A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
+CI labels are optional. For a combined result, `/prs` requires both **Checks: Read-only** and **Commit statuses: Read-only** on the GitHub App installation. The one-click setup does not request them. With either permission missing, the bot still lists the pull request but omits the CI label rather than showing a partial result as passing. A missing or unreadable CI result also has no label. Permission changes may take up to 55 minutes to appear while the bot reuses an installation token.
 
 #### Triage issues and pull requests (optional, webhooks only)
 
@@ -297,12 +297,13 @@ After correcting the signature problem or restoring Redis connectivity, open the
 The ACP tests use a local fake agent and require `python3` on `PATH`. No model credentials are needed.
 
 ```sh
-docker compose up -d redis
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-REDIS_URL=redis://127.0.0.1:6390 cargo test redis_adapters -- --ignored
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+docker compose up -d --wait redis
+REDIS_URL=redis://127.0.0.1:6390 cargo test --locked redis_adapters -- --ignored
 docker compose down
+docker build .
 ```
 
 The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them only against a disposable local Redis instance.
@@ -315,7 +316,7 @@ The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them 
 
 - [Report a bug](https://github.com/fxckcode/fxck-bot/issues/new?template=bug.yml) or [request a feature](https://github.com/fxckcode/fxck-bot/issues/new?template=feature.yml)
 - [Good first issues](https://github.com/fxckcode/fxck-bot/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
-- [Contributing](CONTRIBUTING.md)
+- [Contributing](CONTRIBUTING.md) · [Open your first pull request](CONTRIBUTING.md#your-first-pull-request)
 - [Keep the bot running on a server](docs/running-as-a-service.md)
 - [Support](SUPPORT.md)
 - [Security policy](SECURITY.md)

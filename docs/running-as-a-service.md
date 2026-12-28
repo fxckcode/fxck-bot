@@ -29,6 +29,8 @@ docker compose up -d --no-build --wait
 curl -fsS http://127.0.0.1:3000/ready
 ```
 
+Until the first release is published, clone the repository and run `docker compose up -d --build --wait` instead of the `pull` and `--no-build` commands.
+
 `/review` from Discord needs `REVIEW_AGENTS`, whose commands run inside the container. The stock image does not include them, so with this setup use the automatic summaries only, or build your own image with the agent and its login (setup B is usually simpler).
 
 ## B. Host service with an isolated ACP agent
@@ -124,7 +126,7 @@ The bot runs as a service on the host, Redis stays in Docker, and the agent runs
 
 Windows ACP is still [under verification (#22)](https://github.com/fxckcode/fxck-bot/issues/22). [Fake-agent CI with standard Python](https://github.com/fxckcode/fxck-bot/actions/runs/51458055800/job/159016029535) passed; it does not test Microsoft Store Python, real agent isolation or service startup.
 
-For a sandbox, [verify the Windows binary](releases.md#binaries), configure Redis to start without an interactive login and set the bot environment for a dedicated service account. In Task Scheduler:
+For a sandbox, [verify the Windows binary](releases.md#binaries) (or build from a checkout with `cargo build --release --locked` until the first release is published), configure Redis to start without an interactive login and set the bot environment for a dedicated service account. In Task Scheduler:
 
 1. Create **one** task that runs whether the user is logged on or not. Use **Start a program** with absolute paths to `fxck-bot.exe` and its working directory. Launch the binary directly, not through a command that returns while the bot runs.
 2. Under **Settings**, select **Do not start a new instance** and disable the execution time limit. Remove idle and power conditions that would prevent unattended operation. Leave **Restart on failure** off: a forced exit can leave result `0xFFFFFFFF` without triggering a retry.

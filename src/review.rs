@@ -506,6 +506,7 @@ impl Drop for Trail<'_> {
 #[derive(Debug)]
 pub struct Reviewed {
     url: String,
+    truncated: bool,
     findings: Vec<Finding>,
     /// Findings dropped for lack of proof.
     discarded: usize,
@@ -519,6 +520,18 @@ fn took(seconds: i64) -> String {
 }
 
 impl Reviewed {
+    fn result_text(&self, lang: Lang) -> String {
+        let counts = counts_in(&self.findings, lang);
+        if self.truncated {
+            format!(
+                "{} · {counts}",
+                lang.pick("Partial review", "Review parcial")
+            )
+        } else {
+            counts
+        }
+    }
+
     pub fn card(&self, agent: &str, pr: &PrRef, seconds: i64, lang: Lang) -> Card {
         let t = |en, es| lang.pick(en, es);
         let worst = self.findings.iter().map(|f| f.severity).min();
@@ -526,12 +539,13 @@ impl Reviewed {
             Some(Severity::Critical) => Tone::Bad,
             Some(Severity::Major) => Tone::Warning,
             Some(Severity::Minor) => Tone::Notice,
+            None if self.truncated => Tone::Notice,
             None => Tone::Good,
         };
         let mut text = format!(
             "**{agent}** {}: {}\n\n",
             t("finished", "terminó"),
-            counts_in(&self.findings, lang)
+            self.result_text(lang)
         );
         for f in self.findings.iter().take(CHAT_FINDINGS) {
             let mark = match f.severity {
@@ -742,10 +756,11 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
             reply.summary = "No problem could be shown with code from this change.".into();
         }
         let discarded = claimed - reply.findings.len();
+        let truncated = full.len() > MAX_DIFF_CHARS;
         let context = |inline| Context {
             agent,
             commit: details.head_sha.clone(),
-            truncated: full.len() > MAX_DIFF_CHARS,
+            truncated,
             checked,
             inline,
         };
@@ -771,6 +786,7 @@ impl<A: Installations + InstallationTokens> ReviewService<A> {
         };
         Ok(Reviewed {
             url,
+            truncated,
             findings: reply.findings,
             discarded,
         })
@@ -819,7 +835,7 @@ impl<A: Installations + InstallationTokens> Reviews for ReviewService<A> {
         trail.finish(&result);
         job.finish(match &result {
             Ok(done) => Ok((
-                Text::new(counts(&done.findings), counts_in(&done.findings, Lang::Es)),
+                Text::new(done.result_text(Lang::En), done.result_text(Lang::Es)),
                 done.url.clone(),
             )),
             Err(err) => Err(Text::new(err.text(Lang::En), err.text(Lang::Es))),
@@ -1079,6 +1095,7 @@ mod tests {
     #[test]
     fn the_result_card_shows_the_worst_findings_and_links_the_review() {
         let mut done = Reviewed {
+            truncated: false,
             url: "https://x/review".into(),
             findings: vec![finding(Severity::Critical, "Bad *thing*")],
             discarded: 2,
@@ -1129,6 +1146,7 @@ mod tests {
         );
 
         let done = Reviewed {
+            truncated: false,
             url: "https://x/review".into(),
             findings: vec![finding(Severity::Critical, "t"); 2],
             discarded: 1,
@@ -1192,7 +1210,7 @@ mod tests {
     #[derive(Default)]
     struct FakeApi {
         missing: bool,
-        diff: &'static str,
+        diff: String,
         /// Answers every review with line comments like GitHub does after a push.
         stale_lines: bool,
         /// Every review it was asked to publish, including the rejected ones.
@@ -1215,7 +1233,7 @@ mod tests {
             }))
         }
         async fn review_diff(&self, _t: &str, _r: &str, _n: u64) -> Result<String, PortError> {
-            Ok(self.diff.into())
+            Ok(self.diff.clone())
         }
         async fn submit_review(
             &self,
@@ -1321,8 +1339,33 @@ mod tests {
 
     fn with_diff() -> FakeApi {
         FakeApi {
-            diff: DIFF,
+            diff: DIFF.into(),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_oversized_reviews_are_marked_partial_on_github_and_discord() {
+        for (bytes, partial) in [(60_000, false), (60_001, true), (60_002, true)] {
+            let mut api = with_diff();
+            api.diff.push_str("@@ -4,0 +5 @@\n+// ");
+            let end = "é\n";
+            api.diff
+                .push_str(&"x".repeat(bytes - api.diff.len() - end.len()));
+            api.diff.push_str(end);
+            let (service, api) = service(Some(5), api, REPLY, REFUTED);
+            let done = review(&service, "codex").await.unwrap();
+            let sent = api.sent.lock().unwrap();
+            assert_eq!(sent[0].body.contains("only the first part"), partial);
+            for (lang, notice) in [(Lang::En, "Partial review"), (Lang::Es, "Review parcial")] {
+                let card = done.card("codex", &pr(), 2, lang);
+                assert_eq!(card.text.contains(notice), partial);
+                assert_eq!(card.tone == Tone::Good, !partial);
+                assert_eq!(
+                    service.activity.card(&[], lang).text.contains(notice),
+                    partial
+                );
+            }
         }
     }
 
@@ -1476,5 +1519,42 @@ mod tests {
         assert!(matches!(c, Err(ReviewError::Busy)));
         assert_eq!(api.sent.lock().unwrap().len(), 2);
         assert!(run().await.is_ok(), "slots are released");
+    }
+
+    #[tokio::test]
+    #[ignore = "waits for the production three-minute ACP deadline"]
+    async fn acp_stalled_reviews_release_both_slots_without_publishing() {
+        use crate::acp::{AcpAgent, PYTHON};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, api) = service(Some(5), with_diff(), REPLY, CONFIRMED);
+        for name in ["first", "second"] {
+            let args = vec![
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp_agent.py").into(),
+                "stall review".into(),
+                dir.path().join(name).to_str().unwrap().into(),
+            ];
+            service
+                .agents
+                .insert(name.into(), Arc::new(AcpAgent::new(PYTHON.into(), args)));
+        }
+        let start = tokio::time::Instant::now();
+        let (first, second, third) = tokio::join!(
+            review(&service, "first"),
+            review(&service, "second"),
+            review(&service, "codex"),
+        );
+        assert!(matches!(third, Err(ReviewError::Busy)));
+        assert!(start.elapsed() >= Duration::from_secs(180));
+        for (name, result) in [("first", first), ("second", second)] {
+            assert!(matches!(result, Err(ReviewError::Agent(e)) if e.0 == "ACP review timed out"));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                "cancel received"
+            );
+        }
+        assert!(api.sent.lock().unwrap().is_empty());
+        assert!(service.activity.snapshot().running.is_empty());
+        assert_eq!(service.slots.available_permits(), 2);
     }
 }

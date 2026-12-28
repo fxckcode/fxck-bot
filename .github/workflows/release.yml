@@ -138,6 +138,11 @@ jobs:
         run: |
           cat binaries/*.sha256 > SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 4
+          draft="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$draft" != true ]; then
+            echo "::error::Only drafts can be replaced. For a published release, rerun verify instead."
+            exit 1
+          fi
           gh release upload --clobber "$VERSION" binaries/* SHA256SUMS --repo "$GITHUB_REPOSITORY"
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --dir assets
           cd assets

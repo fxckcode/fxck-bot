@@ -369,8 +369,7 @@ async fn main() -> Result<()> {
     });
 
     // Kept beside the history, which is the folder that survives an update.
-    let announced = std::path::PathBuf::from(env_or("DASHBOARD_DB_PATH", "fxck-bot.sqlite"))
-        .with_file_name("announced-release");
+    let announced = announcement_path(env("DASHBOARD_DB_PATH").ok().as_deref());
     let discord_task = discord_config.map(|config| {
         let announcer = Announcer::new(announced, env!("CARGO_PKG_VERSION"));
         let activity = Activity::new();
@@ -414,6 +413,10 @@ async fn main() -> Result<()> {
         task.await?;
     }
     Ok(())
+}
+
+fn announcement_path(database: Option<&str>) -> std::path::PathBuf {
+    dashboard::database_path(database).with_file_name("announced-release")
 }
 
 /// Opens the history file, or keeps it in memory when that is not possible.
@@ -461,6 +464,21 @@ mod tests {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| (*value).into())
                 .ok_or(std::env::VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn release_marker_stays_beside_the_dashboard_database() {
+        for (path, expected) in [
+            (Some(" /data/history.sqlite"), "/data/announced-release"),
+            (
+                Some("  data folder/history.sqlite  "),
+                "data folder/announced-release",
+            ),
+            (Some("   "), "announced-release"),
+            (None, "announced-release"),
+        ] {
+            assert_eq!(announcement_path(path), std::path::Path::new(expected));
         }
     }
 

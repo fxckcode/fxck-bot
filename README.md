@@ -141,7 +141,7 @@ Only `/review` uses a model. The bot connects out to Discord, so it needs no pub
 
 **Anyone in the allow-list sees every repository of every installation of the app**, including private ones, even without access on GitHub. Replies are visible only to the person who ran the command. Use a GitHub App that is installed only on your own accounts.
 
-A pull request without a CI label either ran no checks or the app may not read them. To read them, grant the app **Checks: Read-only** and **Commit statuses: Read-only**.
+CI labels are optional. For a combined result, `/prs` requires both **Checks: Read-only** and **Commit statuses: Read-only** on the GitHub App installation. The one-click setup does not request them. With either permission missing, the bot still lists the pull request but omits the CI label rather than showing a partial result as passing. A missing or unreadable CI result also has no label. Permission changes may take up to 55 minutes to appear while the bot reuses an installation token.
 
 #### Review from Discord
 
@@ -260,12 +260,13 @@ After correcting the signature problem or restoring Redis connectivity, open the
 The ACP tests use a local fake agent and require `python3` on `PATH`. No model credentials are needed.
 
 ```sh
-docker compose up -d redis
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-REDIS_URL=redis://127.0.0.1:6390 cargo test redis_adapters -- --ignored
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+docker compose up -d --wait redis
+REDIS_URL=redis://127.0.0.1:6390 cargo test --locked redis_adapters -- --ignored
 docker compose down
+docker build .
 ```
 
 The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them only against a disposable local Redis instance.
@@ -278,7 +279,7 @@ The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them 
 
 - [Report a bug](https://github.com/fxckcode/fxck-bot/issues/new?template=bug.yml) or [request a feature](https://github.com/fxckcode/fxck-bot/issues/new?template=feature.yml)
 - [Good first issues](https://github.com/fxckcode/fxck-bot/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
-- [Contributing](CONTRIBUTING.md)
+- [Contributing](CONTRIBUTING.md) · [Open your first pull request](CONTRIBUTING.md#your-first-pull-request)
 - [Keep the bot running on a server](docs/running-as-a-service.md)
 - [Support](SUPPORT.md)
 - [Security policy](SECURITY.md)

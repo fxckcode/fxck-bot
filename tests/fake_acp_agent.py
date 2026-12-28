@@ -39,8 +39,15 @@ assert params == {"protocolVersion": 1, "clientCapabilities": {}}
 send(id=request_id, result={"protocolVersion": 1, "authMethods": []})
 
 request_id, params = request("session/new")
-assert Path(params["cwd"]) == Path.cwd()
-assert not list(Path.cwd().iterdir())
+requested, actual = Path(params["cwd"]), Path.cwd()
+if sys.platform == "win32" or requested != actual:
+    print(
+        f"Fake ACP agent: python={sys.executable} cwd={actual} session/new cwd={requested}",
+        file=sys.stderr,
+        flush=True,
+    )
+assert requested == actual
+assert not list(actual.iterdir())
 assert params["mcpServers"] == []
 assert params["_meta"]["claudeCode"]["options"]["tools"] == []
 if sys.argv[1] == "auth required":

@@ -1,0 +1,39 @@
+name: Community changelog
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      release_id:
+        required: true
+        type: string
+    secrets:
+      COMMUNITY_BOT_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: github.repository == 'fxckcode/fxck-bot' && vars.COMMUNITY_CHANGELOG_CHANNEL_ID != ''
+    runs-on: ubuntu-latest
+    concurrency: community-release-${{ inputs.release_id || github.event.release.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Read current release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id || github.event.release.id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            --jq '{id, tag_name, draft}' > "$RUNNER_TEMP/release.json"
+      - name: Announce once in the public changelog
+        env:
+          COMMUNITY_BOT_TOKEN: ${{ secrets.COMMUNITY_BOT_TOKEN }}
+          COMMUNITY_CHANGELOG_CHANNEL_ID: ${{ vars.COMMUNITY_CHANGELOG_CHANNEL_ID }}
+        run: python3 .github/community.py < "$RUNNER_TEMP/release.json"

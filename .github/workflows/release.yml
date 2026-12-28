@@ -194,3 +194,28 @@ jobs:
           sha256sum --check SHA256SUMS
           for sum in ../binaries/*.sha256; do cmp "$sum" "${sum##*/}"; done
           docker --config "$RUNNER_TEMP/anonymous" pull "ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION#v}"
+
+  # Retry a failed lookup without uploading assets or publishing again.
+  identify:
+    needs: verify
+    if: github.event_name == 'push' && vars.COMMUNITY_CHANGELOG_CHANNEL_ID != ''
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.published.outputs.release_id }}
+    steps:
+      - name: Identify the published release
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  # Publishing with GITHUB_TOKEN does not trigger release: published.
+  community:
+    needs: identify
+    uses: ./.github/workflows/community.yml
+    with:
+      release_id: ${{ needs.identify.outputs.release_id }}
+    secrets:
+      COMMUNITY_BOT_TOKEN: ${{ secrets.COMMUNITY_BOT_TOKEN }}

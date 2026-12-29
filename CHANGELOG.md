@@ -37,7 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - ACP agents start correctly on Windows, where they previously could disconnect while creating a session.
 - The dashboard no longer says the bot is up to date when the version check fails.
 - The dashboard no longer links to a nonexistent pull request for malformed deliveries.
-- Issue triage suggests `bug` for a crash title that also mentions documentation, and matches bug keywords as whole words only.
+- Issue triage suggests `bug` for a crash title that also mentions documentation, and no longer suggests it for words that only contain "bug", such as "debug".
 
 ### Security
 

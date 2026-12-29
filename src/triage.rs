@@ -175,12 +175,10 @@ impl Triage {
             .to_lowercase();
         let fingerprint = hex::encode(Sha256::digest(title.as_bytes()));
         let body = item.body.as_deref().unwrap_or_default().trim();
-        let has_word = |candidates: &[&str]| {
-            title
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| candidates.contains(&w))
-        };
-        let label = if has_word(&["crash", "crashes", "crashed", "crashing"]) {
+        let words = || title.split(|c: char| !c.is_alphanumeric());
+        let has_word = |candidates: &[&str]| words().any(|w| candidates.contains(&w));
+        // Prefix and suffix, so "crashloop" and "typeerror" still count.
+        let label = if words().any(|w| w.starts_with("crash")) {
             "bug"
         } else if has_word(&[
             "doc",
@@ -191,7 +189,9 @@ impl Triage {
             "docstrings",
         ]) {
             "docs"
-        } else if has_word(&["bug", "bugs", "error", "errors", "broken"]) {
+        } else if has_word(&["bug", "bugs", "broken"])
+            || words().any(|w| w.ends_with("error") || w.ends_with("errors"))
+        {
             "bug"
         } else {
             "feature"

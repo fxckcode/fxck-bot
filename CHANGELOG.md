@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-28
+## [0.1.0] - 2026-12-29
 
 ### Added
 
@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - ACP agents start correctly on Windows, where they previously could disconnect while creating a session.
 - The dashboard no longer says the bot is up to date when the version check fails.
 - The dashboard no longer links to a nonexistent pull request for malformed deliveries.
+- Issue triage matches whole words and checks crash words before documentation words, so a documentation title containing "debugging" or "error codes" is no longer suggested as a bug.
 
 ### Security
 

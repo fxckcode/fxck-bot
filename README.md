@@ -53,6 +53,7 @@ Redis stores raw webhook payloads in the job queue and retains payloads for dead
 - A GitHub account or organization that can register a GitHub App and approve installation on the pilot repositories
 - An Anthropic API key (default), or a preinstalled and signed-in ACP agent
 - A public HTTPS endpoint for the shared-pilot reverse proxy (or Node.js with `npx` for development-only Smee testing)
+- To build from source on Linux, the OpenSSL development headers and `pkg-config` (`libssl-dev` and `pkg-config` on Debian/Ubuntu)
 
 ## Register a GitHub App
 

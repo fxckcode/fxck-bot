@@ -77,6 +77,8 @@ On your own computer, run it and follow the setup link it prints (see [Install o
 
 On a disposable Linux host with ports 3000, 3001 and 6390 free, pull both versioned bot images and run `bash tests/release_image.sh NEW OLD` from a checkout (versions without `v`). This starts OLD → NEW → OLD without building, recreating Redis and checking readiness, configuration and a persistent Redis value each time. Omit OLD for the first release. Only the temporary project's volumes are removed.
 
+The checks that need real GitHub, Discord and agents are in [Release validation](validation.md).
+
 ## Cutting a release (maintainers)
 
 1. Move the `[Unreleased]` entries of `CHANGELOG.md` under `## [X.Y.Z] - YYYY-MM-DD`.

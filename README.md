@@ -12,6 +12,8 @@
 
 > **Project status:** early development. Configuration and behavior may change before `v1.0.0`.
 
+**Website:** <https://fxckbot-web.vercel.app>
+
 ## Install on your computer
 
 No Docker, Redis, public address or `.env` file needed.
@@ -315,6 +317,7 @@ The Redis integration tests use a dedicated `fxckbot-test` key prefix. Run them 
 
 ## Community
 
+- [Website](https://fxckbot-web.vercel.app)
 - [Discord community and support](docs/community.md) (invite pending)
 - [Report a bug](https://github.com/fxckcode/fxck-bot/issues/new?template=bug.yml) or [request a feature](https://github.com/fxckcode/fxck-bot/issues/new?template=feature.yml)
 - [Good first issues](https://github.com/fxckcode/fxck-bot/issues?q=is%3Aopen+label%3A%22good+first+issue%22)

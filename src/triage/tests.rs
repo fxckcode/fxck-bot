@@ -291,6 +291,9 @@ async fn documentation_suggestions_match_words_not_docker() {
             "Suggested: bug, high priority",
         ),
         (5, "Fix typo in docs", "Suggested: docs,"),
+        (6, "Update debugging docs", "Suggested: docs,"),
+        (7, "Document error codes", "Suggested: docs,"),
+        (8, "Errors when starting", "Suggested: bug,"),
     ] {
         let mut delivery = job(false, n, "opened");
         let mut payload: serde_json::Value = serde_json::from_slice(&delivery.payload).unwrap();
